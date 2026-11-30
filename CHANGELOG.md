@@ -4,6 +4,12 @@ HyBIG follows semantic versioning. All notable changes to this project will be
 documented in this file. The format is based on [Keep a
 Changelog](http://keepachangelog.com/en/1.0.0/).
 
+## [v2.9.5] - 2026-12-2
+
+### Fixed
+
+* [GITC-9875](https://bugs.earthdata.nasa.gov/browse/GITC-9875): Skip reprojecting data that lies entirely outside the target CRS's area of use. For example, avoids processing south pole data if the output CRS is North Polar Stereographic.
+
 ## [v2.9.4] - 2026-11-18
 
 * Updated readme with documentation about the behavior of multi-banded inputs to HyBIG.

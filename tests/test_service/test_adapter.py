@@ -499,7 +499,7 @@ class TestAdapter(TestCase):
     @patch('hybig.browse.reproject')
     @patch('harmony_service.adapter.download')
     @patch('harmony_service.adapter.stage')
-    def test_request_for_opposite_polar_crs(
+    def test_request_outside_crs_area_of_use(
         self, mock_stage, mock_download, mock_reproject, mock_temp_dir
     ):
         """Ensure a request for Antarctic data in a north polar CRS completes

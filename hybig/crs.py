@@ -106,54 +106,43 @@ def choose_best_crs_from_metadata(crs: rasterio.CRS) -> rasterio.CRS:
     if projection_params.get('proj', None) == 'longlat':
         return rasterio.CRS.from_string(PREFERRED_CRS['global'])
 
-    hemisphere = get_polar_hemisphere(crs)
-    return rasterio.CRS.from_string(PREFERRED_CRS[hemisphere or 'global'])
+    if projection_params.get('lat_0', 0.0) >= 80:
+        return rasterio.CRS.from_string(PREFERRED_CRS['north'])
+
+    if projection_params.get('lat_0', 0.0) <= -80:
+        return rasterio.CRS.from_string(PREFERRED_CRS['south'])
+
+    return rasterio.CRS.from_string(PREFERRED_CRS['global'])
 
 
-def get_polar_hemisphere(crs: rasterio.CRS) -> str | None:
-    """Return the pole a CRS is centred on, if any.
-
-    If the projection latitude of origin is above 80° N -> 'north'
-
-    If the projection latitude of origin is below -80° N -> 'south'
-
-    Otherwise None.
-
-    """
-    latitude_of_origin = pyCRS(crs).to_dict().get('lat_0', 0.0)
-
-    if latitude_of_origin >= 80:
-        return 'north'
-
-    if latitude_of_origin <= -80:
-        return 'south'
-
-    return None
-
-
-def is_source_in_opposite_hemisphere(
+def is_source_outside_crs_area_of_use(
     target_crs: rasterio.CRS, src_ds: DatasetReader
 ) -> bool:
-    """Return True if the source lies entirely in the hemisphere opposite to
-    the pole that a polar target CRS is centred on.
+    """Return True if the source does not intersect the target CRS's area of use.
 
-    Polar projections, e.g. EPSG:3413 and EPSG:3031, cannot meaningfully
-    represent data from the opposite hemisphere: points approaching the
-    opposite pole project towards infinity. Reprojecting such data causes
-    every output tile to map back onto the entire source, which exhausts
-    memory.
+    The area of use is the region a CRS is defined for, as recorded in the
+    EPSG registry, e.g. north of 60° N for EPSG:3413 and south of 60° S for
+    EPSG:3031. Data outside this region does not belong in the target CRS,
+    and reprojecting it can be pathological: Antarctic data projected into
+    EPSG:3413 maps every output tile back onto the entire source, which
+    exhausts memory.
 
-    Non-polar target CRSs always return False.
+    A target CRS without an EPSG code has no known area of use, so always
+    returns False.
 
     """
-    target_hemisphere = get_polar_hemisphere(target_crs)
-    if target_hemisphere is None:
+    epsg_code = target_crs.to_epsg()
+    if epsg_code is None:
+        return False
+
+    area_of_use = pyCRS.from_epsg(epsg_code).area_of_use
+    if area_of_use is None:
         return False
 
     # Some inputs have a flipped (south-up) geotransform, so the source bounds
     # must be ordered before transforming them.
     left, bottom, right, top = src_ds.bounds
-    _, src_south, _, src_north = transform_bounds(
+    src_west, src_south, src_east, src_north = transform_bounds(
         src_ds.crs,
         'EPSG:4326',
         min(left, right),
@@ -162,7 +151,35 @@ def is_source_in_opposite_hemisphere(
         max(bottom, top),
     )
 
-    if target_hemisphere == 'north':
-        return src_north < 0
+    if src_south >= area_of_use.north or src_north <= area_of_use.south:
+        return True
 
-    return src_south > 0
+    src_intervals = get_longitude_intervals(src_west, src_east)
+    area_intervals = get_longitude_intervals(area_of_use.west, area_of_use.east)
+
+    return not any(
+        src_min < area_max and area_min < src_max
+        for src_min, src_max in src_intervals
+        for area_min, area_max in area_intervals
+    )
+
+
+def get_longitude_intervals(west: float, east: float) -> list[tuple[float, float]]:
+    """Split a longitude range into intervals within [-180, 180].
+
+    The input range may cross the antimeridian, either with west > east or
+    with longitudes beyond 180, e.g. [170, 190]. In these cases two intervals
+    are returned, one either side of the antimeridian.
+
+    """
+    if east - west >= 360:
+        return [(-180.0, 180.0)]
+
+    width = east - west if west <= east else east - west + 360
+    west = (west + 180) % 360 - 180
+    east = west + width
+
+    if east > 180:
+        return [(west, 180.0), (-180.0, east - 360)]
+
+    return [(west, east)]

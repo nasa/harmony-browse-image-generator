@@ -1010,7 +1010,7 @@ class TestBrowse(TestCase):
 
     @patch('hybig.browse.get_target_grid_parameters')
     @patch('hybig.browse.reproject')
-    def test_create_browse_imagery_source_in_opposite_hemisphere(
+    def test_create_browse_imagery_source_outside_crs_area_of_use(
         self, reproject_mock, get_target_grid_parameters_mock
     ):
         """Antarctic data requested in a north polar CRS is skipped.

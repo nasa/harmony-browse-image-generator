@@ -18,8 +18,8 @@ from hybig.crs import (
     PREFERRED_CRS,
     choose_best_crs_from_metadata,
     choose_target_crs,
-    get_polar_hemisphere,
-    is_source_in_opposite_hemisphere,
+    get_longitude_intervals,
+    is_source_outside_crs_area_of_use,
 )
 from hybig.exceptions import HyBIGValueError
 from tests.unit.utility import rasterio_test_file
@@ -277,48 +277,31 @@ class TestCrs(TestCase):
                 actual_CRS = choose_best_crs_from_metadata(epsg_code)
                 self.assertEqual(actual_CRS, CRS.from_string(PREFERRED_CRS[expected]))
 
-    def test_get_polar_hemisphere(self):
-        """Test the pole a CRS is centred on is correctly identified."""
-        test_crs = [
-            (CRS.from_string('EPSG:3413'), 'north'),
-            (CRS.from_string('EPSG:3031'), 'south'),
-            (CRS.from_string('EPSG:6931'), 'north'),
-            (CRS.from_string('EPSG:6932'), 'south'),
-            (CRS.from_wkt(WKT_EPSG_3031), 'south'),
-            (CRS.from_wkt(WKT_EPSG_6050), 'north'),
-            (CRS.from_string('EPSG:4326'), None),
-            (CRS.from_string('EPSG:6933'), None),
-            (CRS.from_string('EPSG:32610'), None),
-        ]
-        for crs, expected_hemisphere in test_crs:
-            with self.subTest(f'{crs}: {expected_hemisphere}'):
-                self.assertEqual(get_polar_hemisphere(crs), expected_hemisphere)
 
-
-class TestIsSourceInOppositeHemisphere(TestCase):
-    """Tests for is_source_in_opposite_hemisphere."""
+class TestIsSourceOutsideCrsAreaOfUse(TestCase):
+    """Tests for is_source_outside_crs_area_of_use."""
 
     north_crs = CRS.from_string(PREFERRED_CRS['north'])
     south_crs = CRS.from_string(PREFERRED_CRS['south'])
     global_crs = CRS.from_string(PREFERRED_CRS['global'])
 
-    def assert_opposite_hemisphere(self, file_options: dict, expected: dict):
+    def assert_outside_area_of_use(self, file_options: dict, expected: dict):
         """Check the result for each target CRS against expected values."""
         with rasterio_test_file(**file_options) as tmp_file:
             with rasterio.open(tmp_file) as src_ds:
                 for target_crs, expected_result in expected.items():
                     with self.subTest(target_crs=target_crs.to_string()):
                         self.assertEqual(
-                            is_source_in_opposite_hemisphere(target_crs, src_ds),
+                            is_source_outside_crs_area_of_use(target_crs, src_ds),
                             expected_result,
                         )
 
     def test_antarctic_source_near_but_not_covering_pole(self):
-        """Antarctic data, similar to a NISAR granule near -85°, is only
-        excluded from a north polar target CRS.
+        """Antarctic data, similar to a NISAR granule near -85°, is outside
+        the area of use for a north polar CRS.
 
         """
-        self.assert_opposite_hemisphere(
+        self.assert_outside_area_of_use(
             {
                 'crs': self.south_crs,
                 'transform': from_origin(-300000, 600000, 1000, 1000),
@@ -329,11 +312,11 @@ class TestIsSourceInOppositeHemisphere(TestCase):
         )
 
     def test_antarctic_source_covering_pole(self):
-        """Antarctic data including the south pole is only excluded from a
-        north polar target CRS.
+        """Antarctic data including the south pole is outside the area of use
+        for a north polar CRS.
 
         """
-        self.assert_opposite_hemisphere(
+        self.assert_outside_area_of_use(
             {
                 'crs': self.south_crs,
                 'transform': from_origin(-500000, 500000, 1000, 1000),
@@ -344,8 +327,8 @@ class TestIsSourceInOppositeHemisphere(TestCase):
         )
 
     def test_arctic_source(self):
-        """Arctic data is only excluded from a south polar target CRS."""
-        self.assert_opposite_hemisphere(
+        """Arctic data is outside the area of use for a south polar CRS."""
+        self.assert_outside_area_of_use(
             {
                 'crs': self.north_crs,
                 'transform': from_origin(-500000, 500000, 1000, 1000),
@@ -355,41 +338,108 @@ class TestIsSourceInOppositeHemisphere(TestCase):
             {self.north_crs: False, self.south_crs: True, self.global_crs: False},
         )
 
-    def test_geographic_source_straddling_equator(self):
-        """Data in both hemispheres is never excluded."""
-        self.assert_opposite_hemisphere(
+    def test_mid_latitude_source(self):
+        """Mid-latitude data is outside the area of use for both polar CRSs."""
+        self.assert_outside_area_of_use(
             {
                 'crs': self.global_crs,
-                'transform': from_origin(-10, 10, 1, 1),
+                'transform': from_origin(-10, 40, 1, 1),
+                'height': 10,
+                'width': 20,
+            },
+            {self.north_crs: True, self.south_crs: True, self.global_crs: False},
+        )
+
+    def test_source_partially_inside_area_of_use(self):
+        """Data that only partially overlaps the area of use is retained."""
+        self.assert_outside_area_of_use(
+            {
+                'crs': self.global_crs,
+                'transform': from_origin(-10, 70, 1, 1),
                 'height': 20,
                 'width': 20,
             },
-            {self.north_crs: False, self.south_crs: False, self.global_crs: False},
-        )
-
-    def test_geographic_source_in_southern_mid_latitudes(self):
-        """Southern hemisphere data away from the pole is still excluded from
-        a north polar target CRS.
-
-        """
-        self.assert_opposite_hemisphere(
-            {
-                'crs': self.global_crs,
-                'transform': from_origin(-10, -10, 1, 1),
-                'height': 30,
-                'width': 20,
-            },
-            {self.north_crs: True, self.south_crs: False, self.global_crs: False},
+            {self.north_crs: False, self.south_crs: True, self.global_crs: False},
         )
 
     def test_flipped_geotransform_source(self):
         """A south-up geotransform, with a positive y resolution, is handled."""
-        self.assert_opposite_hemisphere(
+        self.assert_outside_area_of_use(
             {
                 'crs': self.global_crs,
-                'transform': Affine(1, 0, -10, 0, 1, -60),
-                'height': 20,
+                'transform': Affine(1, 0, -10, 0, 1, -80),
+                'height': 10,
                 'width': 20,
             },
             {self.north_crs: True, self.south_crs: False, self.global_crs: False},
         )
+
+    def test_longitude_outside_area_of_use(self):
+        """Data outside the longitude range of a UTM zone is excluded."""
+        utm_zone_10n = CRS.from_string('EPSG:32610')
+        test_cases = [
+            ('inside zone', from_origin(-125, 50, 1, 1), False),
+            ('east of zone', from_origin(-10, 50, 1, 1), True),
+            ('0 to 360 longitudes', from_origin(234, 50, 1, 1), False),
+        ]
+        for description, transform, expected_result in test_cases:
+            with self.subTest(description):
+                self.assert_outside_area_of_use(
+                    {
+                        'crs': self.global_crs,
+                        'transform': transform,
+                        'height': 10,
+                        'width': 4,
+                    },
+                    {utm_zone_10n: expected_result},
+                )
+
+    def test_source_crossing_antimeridian(self):
+        """Data crossing the antimeridian intersects UTM zones either side of
+        it, but not those further away.
+
+        """
+        self.assert_outside_area_of_use(
+            {
+                'crs': self.global_crs,
+                'transform': from_origin(175, 10, 1, 1),
+                'height': 10,
+                'width': 10,
+            },
+            {
+                CRS.from_string('EPSG:32601'): False,
+                CRS.from_string('EPSG:32660'): False,
+                CRS.from_string('EPSG:32610'): True,
+            },
+        )
+
+    def test_target_crs_without_epsg_code(self):
+        """A target CRS with no EPSG code has no area of use to check."""
+        custom_north_polar = CRS.from_proj4(
+            '+proj=stere +lat_0=90 +lat_ts=60 +lon_0=-30 +datum=WGS84'
+        )
+        self.assert_outside_area_of_use(
+            {
+                'crs': self.south_crs,
+                'transform': from_origin(-300000, 600000, 1000, 1000),
+                'height': 300,
+                'width': 200,
+            },
+            {custom_north_polar: False},
+        )
+
+    def test_get_longitude_intervals(self):
+        """Longitude ranges are split at the antimeridian when necessary."""
+        test_cases = [
+            ('simple', (-10, 10), [(-10, 10)]),
+            ('global', (-180, 180), [(-180, 180)]),
+            ('0 to 360 global', (0, 360), [(-180, 180)]),
+            ('west > east', (170, -170), [(170, 180), (-180, -170)]),
+            ('beyond 180', (170, 190), [(170, 180), (-180, -170)]),
+            ('0 to 360 no crossing', (234, 240), [(-126, -120)]),
+        ]
+        for description, (west, east), expected_intervals in test_cases:
+            with self.subTest(description):
+                self.assertListEqual(
+                    get_longitude_intervals(west, east), expected_intervals
+                )
