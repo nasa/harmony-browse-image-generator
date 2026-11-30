@@ -12,11 +12,14 @@ from affine import Affine
 from harmony_service_lib.message import SRS
 from rasterio.crs import CRS
 from rasterio.io import DatasetReader
+from rasterio.transform import from_origin
 
 from hybig.crs import (
     PREFERRED_CRS,
     choose_best_crs_from_metadata,
     choose_target_crs,
+    get_polar_hemisphere,
+    is_source_in_opposite_hemisphere,
 )
 from hybig.exceptions import HyBIGValueError
 from tests.unit.utility import rasterio_test_file
@@ -273,3 +276,120 @@ class TestCrs(TestCase):
             with self.subTest(f'{epsg_code}: {name}'):
                 actual_CRS = choose_best_crs_from_metadata(epsg_code)
                 self.assertEqual(actual_CRS, CRS.from_string(PREFERRED_CRS[expected]))
+
+    def test_get_polar_hemisphere(self):
+        """Test the pole a CRS is centred on is correctly identified."""
+        test_crs = [
+            (CRS.from_string('EPSG:3413'), 'north'),
+            (CRS.from_string('EPSG:3031'), 'south'),
+            (CRS.from_string('EPSG:6931'), 'north'),
+            (CRS.from_string('EPSG:6932'), 'south'),
+            (CRS.from_wkt(WKT_EPSG_3031), 'south'),
+            (CRS.from_wkt(WKT_EPSG_6050), 'north'),
+            (CRS.from_string('EPSG:4326'), None),
+            (CRS.from_string('EPSG:6933'), None),
+            (CRS.from_string('EPSG:32610'), None),
+        ]
+        for crs, expected_hemisphere in test_crs:
+            with self.subTest(f'{crs}: {expected_hemisphere}'):
+                self.assertEqual(get_polar_hemisphere(crs), expected_hemisphere)
+
+
+class TestIsSourceInOppositeHemisphere(TestCase):
+    """Tests for is_source_in_opposite_hemisphere."""
+
+    north_crs = CRS.from_string(PREFERRED_CRS['north'])
+    south_crs = CRS.from_string(PREFERRED_CRS['south'])
+    global_crs = CRS.from_string(PREFERRED_CRS['global'])
+
+    def assert_opposite_hemisphere(self, file_options: dict, expected: dict):
+        """Check the result for each target CRS against expected values."""
+        with rasterio_test_file(**file_options) as tmp_file:
+            with rasterio.open(tmp_file) as src_ds:
+                for target_crs, expected_result in expected.items():
+                    with self.subTest(target_crs=target_crs.to_string()):
+                        self.assertEqual(
+                            is_source_in_opposite_hemisphere(target_crs, src_ds),
+                            expected_result,
+                        )
+
+    def test_antarctic_source_near_but_not_covering_pole(self):
+        """Antarctic data, similar to a NISAR granule near -85°, is only
+        excluded from a north polar target CRS.
+
+        """
+        self.assert_opposite_hemisphere(
+            {
+                'crs': self.south_crs,
+                'transform': from_origin(-300000, 600000, 1000, 1000),
+                'height': 300,
+                'width': 200,
+            },
+            {self.north_crs: True, self.south_crs: False, self.global_crs: False},
+        )
+
+    def test_antarctic_source_covering_pole(self):
+        """Antarctic data including the south pole is only excluded from a
+        north polar target CRS.
+
+        """
+        self.assert_opposite_hemisphere(
+            {
+                'crs': self.south_crs,
+                'transform': from_origin(-500000, 500000, 1000, 1000),
+                'height': 1000,
+                'width': 1000,
+            },
+            {self.north_crs: True, self.south_crs: False, self.global_crs: False},
+        )
+
+    def test_arctic_source(self):
+        """Arctic data is only excluded from a south polar target CRS."""
+        self.assert_opposite_hemisphere(
+            {
+                'crs': self.north_crs,
+                'transform': from_origin(-500000, 500000, 1000, 1000),
+                'height': 1000,
+                'width': 1000,
+            },
+            {self.north_crs: False, self.south_crs: True, self.global_crs: False},
+        )
+
+    def test_geographic_source_straddling_equator(self):
+        """Data in both hemispheres is never excluded."""
+        self.assert_opposite_hemisphere(
+            {
+                'crs': self.global_crs,
+                'transform': from_origin(-10, 10, 1, 1),
+                'height': 20,
+                'width': 20,
+            },
+            {self.north_crs: False, self.south_crs: False, self.global_crs: False},
+        )
+
+    def test_geographic_source_in_southern_mid_latitudes(self):
+        """Southern hemisphere data away from the pole is still excluded from
+        a north polar target CRS.
+
+        """
+        self.assert_opposite_hemisphere(
+            {
+                'crs': self.global_crs,
+                'transform': from_origin(-10, -10, 1, 1),
+                'height': 30,
+                'width': 20,
+            },
+            {self.north_crs: True, self.south_crs: False, self.global_crs: False},
+        )
+
+    def test_flipped_geotransform_source(self):
+        """A south-up geotransform, with a positive y resolution, is handled."""
+        self.assert_opposite_hemisphere(
+            {
+                'crs': self.global_crs,
+                'transform': Affine(1, 0, -10, 0, 1, -60),
+                'height': 20,
+                'width': 20,
+            },
+            {self.north_crs: True, self.south_crs: False, self.global_crs: False},
+        )

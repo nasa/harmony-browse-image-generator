@@ -12,7 +12,7 @@ from harmony_service_lib.exceptions import ForbiddenException
 from harmony_service_lib.message import Message
 from harmony_service_lib.util import config
 from pystac import Catalog
-from rasterio.transform import array_bounds, from_bounds
+from rasterio.transform import array_bounds, from_bounds, from_origin
 from rasterio.warp import Resampling
 
 from harmony_service.adapter import BrowseImageGeneratorAdapter
@@ -494,6 +494,68 @@ class TestAdapter(TestCase):
                 ),
             ]
         )
+
+    @patch('harmony_service.adapter.TemporaryDirectory')
+    @patch('hybig.browse.reproject')
+    @patch('harmony_service.adapter.download')
+    @patch('harmony_service.adapter.stage')
+    def test_request_for_opposite_polar_crs(
+        self, mock_stage, mock_download, mock_reproject, mock_temp_dir
+    ):
+        """Ensure a request for Antarctic data in a north polar CRS completes
+        without error, but does not attempt reprojection or produce output.
+
+        """
+        mock_temp_dir.return_value.__enter__.return_value = self.temp_dir
+        downloaded_file = self.temp_dir / 'input.tiff'
+
+        with rasterio.open(
+            downloaded_file,
+            'w',
+            driver='GTiff',
+            count=1,
+            height=300,
+            width=200,
+            dtype='uint8',
+            crs='EPSG:3031',
+            transform=from_origin(-300000, 600000, 1000, 1000),
+        ) as dst:
+            dst.write(np.ones((1, 300, 200), dtype='uint8'))
+
+        mock_download.return_value = downloaded_file
+
+        message = Message(
+            {
+                'accessToken': self.access_token,
+                'callback': 'https://example.com/',
+                'sources': [{'collection': 'C1234-EEDTEST', 'shortName': 'test'}],
+                'stagingLocation': self.staging_location,
+                'user': self.user,
+                'format': {
+                    'mime': 'image/png',
+                    'crs': 'EPSG:3413',
+                    'srs': {'epsg': 'EPSG:3413'},
+                    'scaleExtent': {
+                        'x': {'min': -4194304, 'max': 4194304},
+                        'y': {'min': -4194304, 'max': 4194304},
+                    },
+                },
+            }
+        )
+
+        hybig = BrowseImageGeneratorAdapter(
+            message, config=self.config, catalog=self.input_stac
+        )
+
+        _, output_catalog = hybig.invoke()
+
+        items = list(output_catalog.get_items())
+        self.assertEqual(len(items), 1)
+        self.assertDictEqual(items[0].assets, {})
+
+        mock_download.assert_called_once()
+        mock_reproject.assert_not_called()
+        mock_stage.assert_not_called()
 
     @patch('harmony_service.adapter.download')
     def test_forbidden_download(self, mock_download):

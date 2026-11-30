@@ -14,6 +14,7 @@ import rasterio
 from harmony_service_lib.message import SRS
 from pyproj import CRS as pyCRS
 from rasterio.io import DatasetReader
+from rasterio.warp import transform_bounds
 
 from hybig.exceptions import HyBIGValueError
 
@@ -105,10 +106,63 @@ def choose_best_crs_from_metadata(crs: rasterio.CRS) -> rasterio.CRS:
     if projection_params.get('proj', None) == 'longlat':
         return rasterio.CRS.from_string(PREFERRED_CRS['global'])
 
-    if projection_params.get('lat_0', 0.0) >= 80:
-        return rasterio.CRS.from_string(PREFERRED_CRS['north'])
+    hemisphere = get_polar_hemisphere(crs)
+    return rasterio.CRS.from_string(PREFERRED_CRS[hemisphere or 'global'])
 
-    if projection_params.get('lat_0', 0.0) <= -80:
-        return rasterio.CRS.from_string(PREFERRED_CRS['south'])
 
-    return rasterio.CRS.from_string(PREFERRED_CRS['global'])
+def get_polar_hemisphere(crs: rasterio.CRS) -> str | None:
+    """Return the pole a CRS is centred on, if any.
+
+    If the projection latitude of origin is above 80° N -> 'north'
+
+    If the projection latitude of origin is below -80° N -> 'south'
+
+    Otherwise None.
+
+    """
+    latitude_of_origin = pyCRS(crs).to_dict().get('lat_0', 0.0)
+
+    if latitude_of_origin >= 80:
+        return 'north'
+
+    if latitude_of_origin <= -80:
+        return 'south'
+
+    return None
+
+
+def is_source_in_opposite_hemisphere(
+    target_crs: rasterio.CRS, src_ds: DatasetReader
+) -> bool:
+    """Return True if the source lies entirely in the hemisphere opposite to
+    the pole that a polar target CRS is centred on.
+
+    Polar projections, e.g. EPSG:3413 and EPSG:3031, cannot meaningfully
+    represent data from the opposite hemisphere: points approaching the
+    opposite pole project towards infinity. Reprojecting such data causes
+    every output tile to map back onto the entire source, which exhausts
+    memory.
+
+    Non-polar target CRSs always return False.
+
+    """
+    target_hemisphere = get_polar_hemisphere(target_crs)
+    if target_hemisphere is None:
+        return False
+
+    # Some inputs have a flipped (south-up) geotransform, so the source bounds
+    # must be ordered before transforming them.
+    left, bottom, right, top = src_ds.bounds
+    _, src_south, _, src_north = transform_bounds(
+        src_ds.crs,
+        'EPSG:4326',
+        min(left, right),
+        min(bottom, top),
+        max(left, right),
+        max(bottom, top),
+    )
+
+    if target_hemisphere == 'north':
+        return src_north < 0
+
+    return src_south > 0

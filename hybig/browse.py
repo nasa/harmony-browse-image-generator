@@ -29,6 +29,7 @@ from hybig.color_utility import (
     greyscale_colormap,
     palette_from_remote_colortable,
 )
+from hybig.crs import choose_target_crs, is_source_in_opposite_hemisphere
 from hybig.exceptions import HyBIGError
 from hybig.sizes import (
     GridParams,
@@ -184,6 +185,10 @@ def create_browse_imagery(
     set of tiles), with a ``.bNN`` band identifier added to the output
     filenames to keep them distinct.
 
+    If the input lies entirely in the hemisphere opposite to the pole of a
+    polar target CRS, no browse imagery is created and an empty list is
+    returned.
+
     """
     output_driver = image_driver(message.format.mime)  # type: ignore
     out_image_file = output_image_file(Path(input_file_path), driver=output_driver)
@@ -193,6 +198,15 @@ def create_browse_imagery(
         with rasterio.open(input_file_path) as src_ds:
             validate_file_type(src_ds)
             validate_file_crs(src_ds)
+
+            target_crs = choose_target_crs(message.format.srs, src_ds)  # type: ignore
+            if is_source_in_opposite_hemisphere(target_crs, src_ds):
+                logger.warning(
+                    f'Input data lies entirely in the hemisphere opposite to '
+                    f'the pole of the target CRS ({target_crs}). Skipping '
+                    'browse image generation.'
+                )
+                return []
 
             band_count = src_ds.count
 
