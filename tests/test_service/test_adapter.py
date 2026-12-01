@@ -8,7 +8,6 @@ from unittest.mock import call, patch
 
 import numpy as np
 import rasterio
-from boto3.exceptions import S3UploadFailedError
 from harmony_service_lib.exceptions import (
     ForbiddenException,
     NoRetryException,
@@ -16,9 +15,10 @@ from harmony_service_lib.exceptions import (
 )
 from harmony_service_lib.message import Message
 from harmony_service_lib.util import config
-from pystac import Catalog
+from pystac import Asset, Catalog
 from rasterio.transform import array_bounds, from_bounds, from_origin
 from rasterio.warp import Resampling
+from requests import ConnectionError as RequestsConnectionError
 
 from harmony_service.adapter import BrowseImageGeneratorAdapter
 from harmony_service.exceptions import (
@@ -593,8 +593,9 @@ class TestAdapter(TestCase):
 
     @patch('harmony_service.adapter.download')
     def test_download_server_error(self, mock_download):
-        """A download that failed due to a server error is transient, so should
-        raise an exception that Harmony will retry.
+        """A download that failed after harmony-service-lib exhausted its
+        retries is not expected to succeed if Harmony retries, so should raise
+        an exception that Harmony will not retry.
 
         """
         mock_download.side_effect = ServerException('Unable to download.')
@@ -609,12 +610,11 @@ class TestAdapter(TestCase):
         )
 
         with self.assertRaisesRegex(
-            HyBIGServiceError, 'Unable to download.'
+            HyBIGNoRetryError, 'Unable to download.'
         ) as context_manager:
             hybig.invoke()
 
-        self.assertNotIsInstance(context_manager.exception, NoRetryException)
-        self.assertEqual(context_manager.exception.category, SERVICE_NAME)
+        self.assertEqual(context_manager.exception.category, 'NoRetry')
 
     @patch('harmony_service.adapter.TemporaryDirectory')
     @patch('harmony_service.adapter.download')
@@ -644,45 +644,33 @@ class TestAdapter(TestCase):
 
         self.assertEqual(context_manager.exception.category, 'NoRetry')
 
-    @patch('harmony_service.adapter.TemporaryDirectory')
-    @patch('hybig.browse.reproject')
+    @patch('hybig.color_utility.requests.get')
     @patch('harmony_service.adapter.download')
-    @patch('harmony_service.adapter.stage')
-    def test_staging_failure(
-        self, mock_stage, mock_download, mock_reproject, mock_temp_dir
-    ):
-        """A failure to stage outputs in S3 is transient, so should raise an
-        exception that Harmony will retry.
+    def test_palette_request_connection_error(self, mock_download, mock_get):
+        """A network failure retrieving the palette is transient, so should
+        raise an exception that Harmony will retry.
 
         """
-        mock_temp_dir.return_value.__enter__.return_value = self.temp_dir
-        downloaded_file = self.temp_dir / 'input.tiff'
-        copy(self.red_tif_fixture, downloaded_file)
-        mock_download.return_value = downloaded_file
-
-        def fake_reproject(*args, **kwargs):
-            """Simulate reproject landing data in the tile footprint."""
-            kwargs['destination'][...] = 1
-
-        mock_reproject.side_effect = fake_reproject
-        mock_stage.side_effect = S3UploadFailedError('Failed to upload input.png')
-
+        mock_get.side_effect = RequestsConnectionError('Connection refused.')
+        input_stac = create_stac(Granule(self.granule_url, 'image/tiff', ['data']))
+        next(input_stac.get_items()).add_asset(
+            'palette', Asset('https://www.example.com/palette.txt', roles=['palette'])
+        )
         message = Message(
             {
                 'sources': [{'collection': 'C1234-EEDTEST', 'shortName': 'test'}],
-                'stagingLocation': self.staging_location,
-                'format': {'mime': 'image/png'},
             }
         )
 
         hybig = BrowseImageGeneratorAdapter(
-            message, config=self.config, catalog=self.input_stac
+            message, config=self.config, catalog=input_stac
         )
 
         with self.assertRaisesRegex(
-            HyBIGServiceError, 'Failed to upload input.png'
+            HyBIGServiceError, 'Failed to retrieve color table'
         ) as context_manager:
             hybig.invoke()
 
         self.assertNotIsInstance(context_manager.exception, NoRetryException)
-        mock_stage.assert_called_once()
+        self.assertEqual(context_manager.exception.category, SERVICE_NAME)
+        mock_download.assert_not_called()

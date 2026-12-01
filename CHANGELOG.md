@@ -8,11 +8,11 @@ Changelog](http://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
-* Raise Harmony NoRetryException in the adapter code if an uncaught error is deterministic. This allows Harmony's default 5 retries to be skipped if we know the error won't resolve itself. Transient errors like boto connection errors will still raise a HyBIGServiceError (HarmonyException).
+* Raise Harmony NoRetryException in the adapter code if an uncaught error is deterministic. This allows Harmony's default 5 retries to be skipped if we know the error won't resolve itself. Only network failures for requests made directly by HyBIG, such as retrieving a remote color palette, will still raise a HyBIGServiceError (HarmonyException), as downloads and staging are already retried by harmony-service-lib.
 
 ### Fixed
 
-* [GITC-9875](https://bugs.earthdata.nasa.gov/browse/GITC-9875): Skip reprojecting data that lies entirely outside the target CRS's area of use. For example, avoids processing south pole data if the output CRS is North Polar Stereographic.
+* [GITC-9875](https://bugs.earthdata.nasa.gov/browse/GITC-9875): Skip reprojecting data that lies entirely outside the latitude range of the GIBS polar grid for the target CRS (north or south of ~38.8 degrees latitude). For example, avoids processing south pole data if the output CRS is North Polar Stereographic.
 
 ## [v2.9.4] - 2026-11-18
 

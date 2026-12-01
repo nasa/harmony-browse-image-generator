@@ -29,6 +29,14 @@ PREFERRED_CRS = {
     'global': 'EPSG:4326',  # WGS 84 -- WGS84 - World Geodetic System 1984, used in GPS
 }
 
+# The (south, north) latitude range covered by each GIBS polar grid, which
+# spans [-4194304, 4194304] meters in x and y. The grid reaches furthest from
+# the pole at its corners: ~38.8 degrees North or South, with a little extra
+GIBS_POLAR_GRID_LATITUDES = {
+    PREFERRED_CRS['north']: (38.5, 90.0),
+    PREFERRED_CRS['south']: (-90.0, -38.5),
+}
+
 
 def choose_target_crs(srs: SRS | None, src_ds: DatasetReader) -> rasterio.CRS:
     """Return the target CRS for the output image.
@@ -122,39 +130,24 @@ def is_source_outside_crs_area_of_use(
 ) -> bool:
     """Return True if the source does not intersect the target CRS's area of use.
 
-    The area of use is the region a CRS is defined for, as recorded in the
-    EPSG registry, e.g. north of 60° N for EPSG:3413 and south of 60° S for
-    EPSG:3031. Data outside this region does not belong in the target CRS,
-    and reprojecting it can be pathological: Antarctic data projected into
-    EPSG:3413 maps every output tile back onto the entire source, which
-    exhausts memory.
+    Only the GIBS polar CRSs have an area of use, which is the latitude range
+    covered by the GIBS polar grid, which extends to ~39°.
+    Data outside this region does not belong in the target CRS, and
+    reprojecting it can cause an OOM error.
 
-    Always returns False when the area of use cannot be reliably compared to
-    the source:
-
-    * The source is already in the target CRS, so no reprojection is needed.
-      The GIBS polar grids extend beyond the EPSG area of use, e.g. to ~39° N
-      at the corners of the EPSG:3413 grid.
-    * The target CRS has no EPSG code, so no known area of use.
-    * The source bounds cannot be transformed to geographic coordinates, e.g.
-      the corners of a full-disk geostationary image are off the Earth.
+    Always returns False for other target CRSs, or if the source bounds cannot
+    be transformed to geographic coordinates, e.g. the corners of a full-disk
+    geostationary image are off the Earth.
 
     """
-    if target_crs == src_ds.crs:
-        return False
-
-    epsg_code = target_crs.to_epsg()
-    if epsg_code is None:
-        return False
-
-    area_of_use = pyCRS.from_epsg(epsg_code).area_of_use
+    area_of_use = GIBS_POLAR_GRID_LATITUDES.get(target_crs.to_string())
     if area_of_use is None:
         return False
 
     # Some inputs have a flipped (south-up) geotransform, so the source bounds
     # must be ordered before transforming them.
     left, bottom, right, top = src_ds.bounds
-    src_west, src_south, src_east, src_north = transform_bounds(
+    src_bounds = transform_bounds(
         src_ds.crs,
         'EPSG:4326',
         min(left, right),
@@ -163,40 +156,9 @@ def is_source_outside_crs_area_of_use(
         max(bottom, top),
     )
 
-    if not all(
-        math.isfinite(bound) for bound in (src_west, src_south, src_east, src_north)
-    ):
+    if not all(math.isfinite(bound) for bound in src_bounds):
         return False
 
-    if src_south >= area_of_use.north or src_north <= area_of_use.south:
-        return True
-
-    src_intervals = get_longitude_intervals(src_west, src_east)
-    area_intervals = get_longitude_intervals(area_of_use.west, area_of_use.east)
-
-    return not any(
-        src_min < area_max and area_min < src_max
-        for src_min, src_max in src_intervals
-        for area_min, area_max in area_intervals
-    )
-
-
-def get_longitude_intervals(west: float, east: float) -> list[tuple[float, float]]:
-    """Split a longitude range into intervals within [-180, 180].
-
-    The input range may cross the antimeridian, either with west > east or
-    with longitudes beyond 180, e.g. [170, 190]. In these cases two intervals
-    are returned, one either side of the antimeridian.
-
-    """
-    if east - west >= 360:
-        return [(-180.0, 180.0)]
-
-    width = east - west if west <= east else east - west + 360
-    west = (west + 180) % 360 - 180
-    east = west + width
-
-    if east > 180:
-        return [(west, 180.0), (-180.0, east - 360)]
-
-    return [(west, east)]
+    _, src_south, _, src_north = src_bounds
+    area_south, area_north = area_of_use
+    return src_south >= area_north or src_north <= area_south

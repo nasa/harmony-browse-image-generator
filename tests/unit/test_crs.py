@@ -18,7 +18,6 @@ from hybig.crs import (
     PREFERRED_CRS,
     choose_best_crs_from_metadata,
     choose_target_crs,
-    get_longitude_intervals,
     is_source_outside_crs_area_of_use,
 )
 from hybig.exceptions import HyBIGValueError
@@ -343,7 +342,7 @@ class TestIsSourceOutsideCrsAreaOfUse(TestCase):
         self.assert_outside_area_of_use(
             {
                 'crs': self.global_crs,
-                'transform': from_origin(-10, 40, 1, 1),
+                'transform': from_origin(-10, 30, 1, 1),
                 'height': 10,
                 'width': 20,
             },
@@ -374,50 +373,30 @@ class TestIsSourceOutsideCrsAreaOfUse(TestCase):
             {self.north_crs: True, self.south_crs: False, self.global_crs: False},
         )
 
-    def test_longitude_outside_area_of_use(self):
-        """Data outside the longitude range of a UTM zone is excluded."""
-        utm_zone_10n = CRS.from_string('EPSG:32610')
-        test_cases = [
-            ('inside zone', from_origin(-125, 50, 1, 1), False),
-            ('east of zone', from_origin(-10, 50, 1, 1), True),
-            ('0 to 360 longitudes', from_origin(234, 50, 1, 1), False),
-        ]
-        for description, transform, expected_result in test_cases:
-            with self.subTest(description):
-                self.assert_outside_area_of_use(
-                    {
-                        'crs': self.global_crs,
-                        'transform': transform,
-                        'height': 10,
-                        'width': 4,
-                    },
-                    {utm_zone_10n: expected_result},
-                )
-
-    def test_source_crossing_antimeridian(self):
-        """Data crossing the antimeridian intersects UTM zones either side of
-        it, but not those further away.
+    def test_source_in_polar_grid_corner(self):
+        """Data south of 60° N, the EPSG:3413 registry area of use, is retained
+        if it is within a corner of the GIBS north polar grid.
 
         """
         self.assert_outside_area_of_use(
             {
                 'crs': self.global_crs,
-                'transform': from_origin(175, 10, 1, 1),
+                'transform': from_origin(-5, 50, 1, 1),
                 'height': 10,
                 'width': 10,
             },
-            {
-                CRS.from_string('EPSG:32601'): False,
-                CRS.from_string('EPSG:32660'): False,
-                CRS.from_string('EPSG:32610'): True,
-            },
+            {self.north_crs: False, self.south_crs: True, self.global_crs: False},
         )
 
-    def test_target_crs_without_epsg_code(self):
-        """A target CRS with no EPSG code has no area of use to check."""
+    def test_non_gibs_target_crs(self):
+        """Target CRSs other than the GIBS polar CRSs have no area of use, so
+        the source is never outside of it.
+
+        """
         custom_north_polar = CRS.from_proj4(
             '+proj=stere +lat_0=90 +lat_ts=60 +lon_0=-30 +datum=WGS84'
         )
+        utm_zone_10n = CRS.from_string('EPSG:32610')
         self.assert_outside_area_of_use(
             {
                 'crs': self.south_crs,
@@ -425,22 +404,7 @@ class TestIsSourceOutsideCrsAreaOfUse(TestCase):
                 'height': 300,
                 'width': 200,
             },
-            {custom_north_polar: False},
-        )
-
-    def test_source_in_target_crs_outside_area_of_use(self):
-        """Data already in the target CRS is retained, even if it is in a
-        corner of the GIBS grid that is outside the EPSG area of use.
-
-        """
-        self.assert_outside_area_of_use(
-            {
-                'crs': self.north_crs,
-                'transform': from_origin(3800000, -3800000, 10000, 10000),
-                'height': 39,
-                'width': 39,
-            },
-            {self.north_crs: False, self.south_crs: True, self.global_crs: False},
+            {custom_north_polar: False, utm_zone_10n: False},
         )
 
     def test_source_bounds_not_transformable(self):
@@ -460,19 +424,3 @@ class TestIsSourceOutsideCrsAreaOfUse(TestCase):
             },
             {self.north_crs: False, self.south_crs: False, self.global_crs: False},
         )
-
-    def test_get_longitude_intervals(self):
-        """Longitude ranges are split at the antimeridian when necessary."""
-        test_cases = [
-            ('simple', (-10, 10), [(-10, 10)]),
-            ('global', (-180, 180), [(-180, 180)]),
-            ('0 to 360 global', (0, 360), [(-180, 180)]),
-            ('west > east', (170, -170), [(170, 180), (-180, -170)]),
-            ('beyond 180', (170, 190), [(170, 180), (-180, -170)]),
-            ('0 to 360 no crossing', (234, 240), [(-126, -120)]),
-        ]
-        for description, (west, east), expected_intervals in test_cases:
-            with self.subTest(description):
-                self.assertListEqual(
-                    get_longitude_intervals(west, east), expected_intervals
-                )

@@ -7,13 +7,6 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import requests
-from boto3.exceptions import S3UploadFailedError
-from botocore.exceptions import ClientError
-from botocore.exceptions import ConnectionError as BotoConnectionError
-from botocore.exceptions import HTTPClientError as BotoHTTPClientError
-from botocore.exceptions import IncompleteReadError as BotoIncompleteReadError
-from harmony_service_lib.exceptions import ServerException
-from s3transfer.exceptions import RetriesExceededError as S3RetriesExceededError
 
 KNOWN_MIME_TYPES = {
     '.nc4': 'application/x-netcdf4',
@@ -23,21 +16,13 @@ KNOWN_MIME_TYPES = {
     '.pgw': 'text/plain',
 }
 
-# Exceptions caused by network or infrastructure problems, rather than the
-# request itself, which may succeed if Harmony retries the work item.
+# Network failures for requests made directly by HyBIG, e.g. for a remote
+# palette, which may succeed if Harmony retries the work item. Downloads
+# are already retried by harmony-service-lib so a failure there is not
+# expected to succeed on retry.
 TRANSIENT_EXCEPTIONS = (
-    ServerException,  # Download failed after exhausting harmony-service-lib retries
     requests.exceptions.ConnectionError,
     requests.exceptions.Timeout,
-    BotoConnectionError,
-    BotoHTTPClientError,
-    BotoIncompleteReadError,
-    S3UploadFailedError,
-    # S3 download failed after exhausting s3transfer retries. The underlying
-    # error is stored as an attribute, not chained via ``__cause__``.
-    S3RetriesExceededError,
-    ConnectionError,
-    TimeoutError,
 )
 
 
@@ -111,8 +96,8 @@ def is_transient_error(exception: BaseException) -> bool:
     ``raise ... from ...``) are checked, as HyBIG wraps underlying errors,
     e.g. a failed palette request is re-raised as a ``HyBIGError``.
 
-    An error is transient if it is a network or infrastructure failure, or an
-    HTTP response indicating a server error or throttling.
+    An error is transient if it is a network failure, or an HTTP response
+    indicating a server error or throttling.
 
     """
     current: BaseException | None = exception
@@ -128,11 +113,11 @@ def is_transient_error(exception: BaseException) -> bool:
 
 def get_http_status_code(exception: BaseException) -> int | None:
     """Return the HTTP status code of a failed request, if available."""
-    if isinstance(exception, requests.exceptions.HTTPError):
-        if exception.response is not None:
-            return exception.response.status_code
-    elif isinstance(exception, ClientError):
-        return exception.response.get('ResponseMetadata', {}).get('HTTPStatusCode')
+    if (
+        isinstance(exception, requests.exceptions.HTTPError)
+        and exception.response is not None
+    ):
+        return exception.response.status_code
 
     return None
 
