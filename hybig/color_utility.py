@@ -38,11 +38,21 @@ def remove_alpha(raster: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
 
 
 def palette_from_remote_colortable(url: str) -> ColorPalette:
-    """Return a gdal ColorPalette from a remote colortable."""
-    response = requests.get(url, timeout=10)
+    """Return a gdal ColorPalette from a remote colortable.
+
+    Raise a HyBIGError if the request fails, chained to the underlying
+    exception, so that network failures and HTTP errors are not mistaken for
+    a source without color information.
+
+    """
     try:
+        response = requests.get(url, timeout=10)
         response.raise_for_status()
-    except requests.HTTPError as error:
+    except (
+        requests.HTTPError,
+        requests.ConnectionError,
+        requests.Timeout,
+    ) as error:
         raise HyBIGError(f'Failed to retrieve color table at {url}') from error
 
     palette = ColorPalette()

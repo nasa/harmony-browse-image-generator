@@ -147,9 +147,10 @@ class BrowseImageGeneratorAdapter(BaseHarmonyAdapter):
                 item_assets: list[tuple[str, str, str]] = []
 
                 if not image_file_list:
-                    # If output is empty, log an error message but don't throw an
-                    # Exception, just return an empty stac item
-                    self.logger.error('No output assets produced from HyBIG call.')
+                    # If output is empty, e.g. the input is outside the target
+                    # CRS's area of use, don't throw an Exception, just return an
+                    # empty stac item
+                    self.logger.warning('No output assets produced from HyBIG call.')
                     return self.create_output_stac_item(item, item_assets)
 
                 for (

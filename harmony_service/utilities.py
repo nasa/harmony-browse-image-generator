@@ -11,7 +11,9 @@ from boto3.exceptions import S3UploadFailedError
 from botocore.exceptions import ClientError
 from botocore.exceptions import ConnectionError as BotoConnectionError
 from botocore.exceptions import HTTPClientError as BotoHTTPClientError
+from botocore.exceptions import IncompleteReadError as BotoIncompleteReadError
 from harmony_service_lib.exceptions import ServerException
+from s3transfer.exceptions import RetriesExceededError as S3RetriesExceededError
 
 KNOWN_MIME_TYPES = {
     '.nc4': 'application/x-netcdf4',
@@ -29,7 +31,13 @@ TRANSIENT_EXCEPTIONS = (
     requests.exceptions.Timeout,
     BotoConnectionError,
     BotoHTTPClientError,
+    BotoIncompleteReadError,
     S3UploadFailedError,
+    # S3 download failed after exhausting s3transfer retries. The underlying
+    # error is stored as an attribute, not chained via ``__cause__``.
+    S3RetriesExceededError,
+    ConnectionError,
+    TimeoutError,
 )
 
 

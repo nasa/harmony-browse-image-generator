@@ -428,6 +428,39 @@ class TestIsSourceOutsideCrsAreaOfUse(TestCase):
             {custom_north_polar: False},
         )
 
+    def test_source_in_target_crs_outside_area_of_use(self):
+        """Data already in the target CRS is retained, even if it is in a
+        corner of the GIBS grid that is outside the EPSG area of use.
+
+        """
+        self.assert_outside_area_of_use(
+            {
+                'crs': self.north_crs,
+                'transform': from_origin(3800000, -3800000, 10000, 10000),
+                'height': 39,
+                'width': 39,
+            },
+            {self.north_crs: False, self.south_crs: True, self.global_crs: False},
+        )
+
+    def test_source_bounds_not_transformable(self):
+        """A full-disk geostationary source has corners that are off the
+        Earth, so its geographic bounds are not finite and it is retained.
+
+        """
+        geostationary_crs = CRS.from_proj4(
+            '+proj=geos +h=35786023 +lon_0=-75 +sweep=x +datum=WGS84'
+        )
+        self.assert_outside_area_of_use(
+            {
+                'crs': geostationary_crs,
+                'transform': from_origin(-5434894.67, 5434894.67, 10000, 10000),
+                'height': 1087,
+                'width': 1087,
+            },
+            {self.north_crs: False, self.south_crs: False, self.global_crs: False},
+        )
+
     def test_get_longitude_intervals(self):
         """Longitude ranges are split at the antimeridian when necessary."""
         test_cases = [

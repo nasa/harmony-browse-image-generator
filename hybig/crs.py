@@ -10,6 +10,8 @@ Format object.
 
 """
 
+import math
+
 import rasterio
 from harmony_service_lib.message import SRS
 from pyproj import CRS as pyCRS
@@ -127,10 +129,20 @@ def is_source_outside_crs_area_of_use(
     EPSG:3413 maps every output tile back onto the entire source, which
     exhausts memory.
 
-    A target CRS without an EPSG code has no known area of use, so always
-    returns False.
+    Always returns False when the area of use cannot be reliably compared to
+    the source:
+
+    * The source is already in the target CRS, so no reprojection is needed.
+      The GIBS polar grids extend beyond the EPSG area of use, e.g. to ~39° N
+      at the corners of the EPSG:3413 grid.
+    * The target CRS has no EPSG code, so no known area of use.
+    * The source bounds cannot be transformed to geographic coordinates, e.g.
+      the corners of a full-disk geostationary image are off the Earth.
 
     """
+    if target_crs == src_ds.crs:
+        return False
+
     epsg_code = target_crs.to_epsg()
     if epsg_code is None:
         return False
@@ -150,6 +162,11 @@ def is_source_outside_crs_area_of_use(
         max(left, right),
         max(bottom, top),
     )
+
+    if not all(
+        math.isfinite(bound) for bound in (src_west, src_south, src_east, src_north)
+    ):
+        return False
 
     if src_south >= area_of_use.north or src_north <= area_of_use.south:
         return True

@@ -5,6 +5,7 @@ from unittest.mock import Mock, patch
 from harmony_service_lib.message import Source as HarmonySource
 from pystac import Asset, Item
 from rasterio import DatasetReader
+from requests import ConnectionError as RequestsConnectionError
 from requests import Response
 
 from hybig.color_palette import ColorPalette
@@ -246,6 +247,41 @@ class TestColorUtility(TestCase):
             HyBIGError, 'Failed to retrieve color table at url:of:colortable'
         ):
             get_color_palette(ds, source, None)
+        ds.colormap.assert_not_called()
+
+    @patch('hybig.color_utility.requests.get')
+    def test_get_color_palette_request_connection_error(self, get_mock):
+        """A network failure is raised, rather than treated as a source
+        without color information.
+
+        """
+        get_mock.side_effect = RequestsConnectionError('connection refused')
+        ds = Mock(DatasetReader)
+        ds.colormap = Mock()
+
+        source = HarmonySource(
+            {
+                'variables': [
+                    {
+                        'relatedUrls': [
+                            {
+                                'url': 'url:of:colortable',
+                                'urlContentType': 'VisualizationURL',
+                                'type': 'Color Map',
+                            }
+                        ],
+                    }
+                ],
+            }
+        )
+        with self.assertRaisesRegex(
+            HyBIGError, 'Failed to retrieve color table at url:of:colortable'
+        ) as context_manager:
+            get_color_palette(ds, source, None)
+
+        self.assertIsInstance(
+            context_manager.exception.__cause__.__cause__, RequestsConnectionError
+        )
         ds.colormap.assert_not_called()
 
     @patch('hybig.color_utility.palette_from_remote_colortable')

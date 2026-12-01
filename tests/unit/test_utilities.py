@@ -6,9 +6,11 @@ from boto3.exceptions import S3UploadFailedError
 from botocore.exceptions import (
     ClientError,
     EndpointConnectionError,
+    IncompleteReadError,
     ReadTimeoutError,
 )
 from harmony_service_lib.exceptions import ForbiddenException, ServerException
+from s3transfer.exceptions import RetriesExceededError
 
 from harmony_service.utilities import (
     asset_matches_variable,
@@ -172,6 +174,16 @@ class TestUtilities(TestCase):
             ('boto read timeout', ReadTimeoutError(endpoint_url='url')),
             ('S3 server error', client_error(503, 'SlowDown')),
             ('S3 upload failed', S3UploadFailedError('upload failed')),
+            (
+                'S3 download retries exhausted',
+                RetriesExceededError(TimeoutError()),
+            ),
+            (
+                'S3 incomplete read',
+                IncompleteReadError(actual_bytes=1, expected_bytes=2),
+            ),
+            ('connection reset', ConnectionResetError()),
+            ('socket timeout', TimeoutError()),
             ('wrapped connection error', chained_error(requests.ConnectionError())),
             ('wrapped HTTP 503', chained_error(http_error(503))),
             (

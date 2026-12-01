@@ -4,7 +4,7 @@ HyBIG follows semantic versioning. All notable changes to this project will be
 documented in this file. The format is based on [Keep a
 Changelog](http://keepachangelog.com/en/1.0.0/).
 
-## [v2.9.5] - 2026-12-2
+## [v2.9.5] - 2026-12-02
 
 ### Changed
 
