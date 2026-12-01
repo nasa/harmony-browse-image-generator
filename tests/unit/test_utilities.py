@@ -1,12 +1,52 @@
 from pathlib import Path
 from unittest import TestCase
 
+import requests
+from boto3.exceptions import S3UploadFailedError
+from botocore.exceptions import (
+    ClientError,
+    EndpointConnectionError,
+    ReadTimeoutError,
+)
+from harmony_service_lib.exceptions import ForbiddenException, ServerException
+
 from harmony_service.utilities import (
     asset_matches_variable,
     get_asset_name,
     get_file_mime_type,
     get_tiled_file_extension,
+    is_transient_error,
 )
+from hybig.exceptions import HyBIGError
+
+
+def http_error(status_code: int) -> requests.HTTPError:
+    """Create a requests HTTPError for a response with the given status."""
+    response = requests.Response()
+    response.status_code = status_code
+    return requests.HTTPError(response=response)
+
+
+def client_error(status_code: int, code: str) -> ClientError:
+    """Create a botocore ClientError with the given status and error code."""
+    return ClientError(
+        {
+            'Error': {'Code': code, 'Message': 'message'},
+            'ResponseMetadata': {'HTTPStatusCode': status_code},
+        },
+        'GetObject',
+    )
+
+
+def chained_error(cause: Exception) -> HyBIGError:
+    """Return a HyBIGError explicitly raised from the given cause."""
+    try:
+        try:
+            raise cause
+        except Exception as exception:
+            raise HyBIGError('wrapped') from exception
+    except HyBIGError as hybig_error:
+        return hybig_error
 
 
 class TestUtilities(TestCase):
@@ -115,3 +155,46 @@ class TestUtilities(TestCase):
         for test_params, expected in test_params:
             actual = asset_matches_variable(*test_params)
             self.assertEqual(expected, actual, f'params: {test_params}')
+
+    def test_is_transient_error(self):
+        """Ensure network and infrastructure failures are retryable, while
+        other failures are not.
+
+        """
+        transient_errors = [
+            ('download retries exhausted', ServerException('server error')),
+            ('requests connection error', requests.exceptions.ConnectionError()),
+            ('requests timeout', requests.exceptions.ReadTimeout()),
+            ('HTTP 500', http_error(500)),
+            ('HTTP 503', http_error(503)),
+            ('HTTP 429', http_error(429)),
+            ('boto connection error', EndpointConnectionError(endpoint_url='url')),
+            ('boto read timeout', ReadTimeoutError(endpoint_url='url')),
+            ('S3 server error', client_error(503, 'SlowDown')),
+            ('S3 upload failed', S3UploadFailedError('upload failed')),
+            ('wrapped connection error', chained_error(requests.ConnectionError())),
+            ('wrapped HTTP 503', chained_error(http_error(503))),
+            (
+                'doubly wrapped HTTP 503',
+                chained_error(chained_error(http_error(503))),
+            ),
+        ]
+        for description, exception in transient_errors:
+            with self.subTest(description):
+                self.assertTrue(is_transient_error(exception))
+
+        non_transient_errors = [
+            ('forbidden download', ForbiddenException('forbidden')),
+            ('HTTP 404', http_error(404)),
+            ('HTTP error without response', requests.HTTPError()),
+            ('S3 object missing', client_error(404, 'NoSuchKey')),
+            ('S3 access denied', client_error(403, 'AccessDenied')),
+            ('HyBIG library error', HyBIGError('bad input')),
+            ('wrapped HTTP 404', chained_error(http_error(404))),
+            ('wrapped value error', chained_error(ValueError('bad value'))),
+            ('missing STAC asset', StopIteration()),
+            ('memory error', MemoryError()),
+        ]
+        for description, exception in non_transient_errors:
+            with self.subTest(description):
+                self.assertFalse(is_transient_error(exception))

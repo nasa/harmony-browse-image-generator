@@ -6,6 +6,13 @@ from os.path import splitext
 from pathlib import Path
 from urllib.parse import urlparse
 
+import requests
+from boto3.exceptions import S3UploadFailedError
+from botocore.exceptions import ClientError
+from botocore.exceptions import ConnectionError as BotoConnectionError
+from botocore.exceptions import HTTPClientError as BotoHTTPClientError
+from harmony_service_lib.exceptions import ServerException
+
 KNOWN_MIME_TYPES = {
     '.nc4': 'application/x-netcdf4',
     '.h5': 'application/x-hdf5',
@@ -13,6 +20,17 @@ KNOWN_MIME_TYPES = {
     '.jgw': 'text/plain',
     '.pgw': 'text/plain',
 }
+
+# Exceptions caused by network or infrastructure problems, rather than the
+# request itself, which may succeed if Harmony retries the work item.
+TRANSIENT_EXCEPTIONS = (
+    ServerException,  # Download failed after exhausting harmony-service-lib retries
+    requests.exceptions.ConnectionError,
+    requests.exceptions.Timeout,
+    BotoConnectionError,
+    BotoHTTPClientError,
+    S3UploadFailedError,
+)
 
 
 def get_tiled_file_extension(file_name: Path) -> str:
@@ -76,3 +94,41 @@ def get_file_mime_type(file_name: Path | str) -> str | None:
         mime_type = (KNOWN_MIME_TYPES.get(splitext(file_name)[1]), None)
 
     return mime_type[0]
+
+
+def is_transient_error(exception: BaseException) -> bool:
+    """Return True if the exception may succeed if retried.
+
+    The exception and each exception that explicitly caused it (via
+    ``raise ... from ...``) are checked, as HyBIG wraps underlying errors,
+    e.g. a failed palette request is re-raised as a ``HyBIGError``.
+
+    An error is transient if it is a network or infrastructure failure, or an
+    HTTP response indicating a server error or throttling.
+
+    """
+    current: BaseException | None = exception
+    while current is not None:
+        if isinstance(current, TRANSIENT_EXCEPTIONS) or is_retryable_http_status(
+            get_http_status_code(current)
+        ):
+            return True
+        current = current.__cause__
+
+    return False
+
+
+def get_http_status_code(exception: BaseException) -> int | None:
+    """Return the HTTP status code of a failed request, if available."""
+    if isinstance(exception, requests.exceptions.HTTPError):
+        if exception.response is not None:
+            return exception.response.status_code
+    elif isinstance(exception, ClientError):
+        return exception.response.get('ResponseMetadata', {}).get('HTTPStatusCode')
+
+    return None
+
+
+def is_retryable_http_status(status_code: int | None) -> bool:
+    """Return True for HTTP server errors (5xx) and throttling (429)."""
+    return status_code is not None and (status_code == 429 or status_code >= 500)

@@ -16,6 +16,7 @@ from rasterio.coords import BoundingBox
 from rasterio.crs import CRS
 from rasterio.io import DatasetReader, DatasetWriter
 from rasterio.warp import Resampling
+from requests import HTTPError, Response
 
 from hybig.browse import (
     MAX_WARP_THREADS,
@@ -1111,7 +1112,9 @@ class TestBrowse(TestCase):
 
         with self.subTest('failed retrieval of colortable'):
             url = 'http://this-domain-does-not-exist.com/bad-url'
-            mock_get.return_value.ok = False
+            failed_response = Response()
+            failed_response.status_code = 404
+            mock_get.return_value = failed_response
 
             with self.assertRaises(HyBIGError) as excepted:
                 palette_from_remote_colortable(url)
@@ -1123,6 +1126,7 @@ class TestBrowse(TestCase):
                     ' http://this-domain-does-not-exist.com/bad-url'
                 ),
             )
+            self.assertIsInstance(excepted.exception.__cause__, HTTPError)
 
     def test_scale_paletted_1band_clips_underflow_values(self):
         """Test that values below the palette min are clipped to lowest color."""

@@ -8,7 +8,12 @@ from unittest.mock import call, patch
 
 import numpy as np
 import rasterio
-from harmony_service_lib.exceptions import ForbiddenException
+from boto3.exceptions import S3UploadFailedError
+from harmony_service_lib.exceptions import (
+    ForbiddenException,
+    NoRetryException,
+    ServerException,
+)
 from harmony_service_lib.message import Message
 from harmony_service_lib.util import config
 from pystac import Catalog
@@ -16,7 +21,11 @@ from rasterio.transform import array_bounds, from_bounds, from_origin
 from rasterio.warp import Resampling
 
 from harmony_service.adapter import BrowseImageGeneratorAdapter
-from harmony_service.exceptions import HyBIGServiceError
+from harmony_service.exceptions import (
+    SERVICE_NAME,
+    HyBIGNoRetryError,
+    HyBIGServiceError,
+)
 from hybig.browse import (
     convert_multiband_to_raster,
     warp_thread_count,
@@ -559,6 +568,10 @@ class TestAdapter(TestCase):
 
     @patch('harmony_service.adapter.download')
     def test_forbidden_download(self, mock_download):
+        """A forbidden download will not succeed on retry, so should raise an
+        exception that Harmony will not retry.
+
+        """
         mock_download.side_effect = ForbiddenException('You are forbidden to download.')
         message = Message(
             {
@@ -571,7 +584,105 @@ class TestAdapter(TestCase):
         )
 
         with self.assertRaisesRegex(
-            HyBIGServiceError,
+            HyBIGNoRetryError,
             ('You are forbidden to download.'),
-        ):
+        ) as context_manager:
             hybig.invoke()
+
+        self.assertEqual(context_manager.exception.category, 'NoRetry')
+
+    @patch('harmony_service.adapter.download')
+    def test_download_server_error(self, mock_download):
+        """A download that failed due to a server error is transient, so should
+        raise an exception that Harmony will retry.
+
+        """
+        mock_download.side_effect = ServerException('Unable to download.')
+        message = Message(
+            {
+                'sources': [{'collection': 'C1234-EEDTEST', 'shortName': 'test'}],
+            }
+        )
+
+        hybig = BrowseImageGeneratorAdapter(
+            message, config=self.config, catalog=self.input_stac
+        )
+
+        with self.assertRaisesRegex(
+            HyBIGServiceError, 'Unable to download.'
+        ) as context_manager:
+            hybig.invoke()
+
+        self.assertNotIsInstance(context_manager.exception, NoRetryException)
+        self.assertEqual(context_manager.exception.category, SERVICE_NAME)
+
+    @patch('harmony_service.adapter.TemporaryDirectory')
+    @patch('harmony_service.adapter.download')
+    def test_invalid_input_file(self, mock_download, mock_temp_dir):
+        """An input that is not a GeoTIFF will not succeed on retry, so should
+        raise an exception that Harmony will not retry.
+
+        """
+        mock_temp_dir.return_value.__enter__.return_value = self.temp_dir
+        downloaded_file = self.temp_dir / 'input.tiff'
+        downloaded_file.write_text('This is not a GeoTIFF.')
+        mock_download.return_value = downloaded_file
+
+        message = Message(
+            {
+                'sources': [{'collection': 'C1234-EEDTEST', 'shortName': 'test'}],
+                'format': {'mime': 'image/png'},
+            }
+        )
+
+        hybig = BrowseImageGeneratorAdapter(
+            message, config=self.config, catalog=self.input_stac
+        )
+
+        with self.assertRaises(HyBIGNoRetryError) as context_manager:
+            hybig.invoke()
+
+        self.assertEqual(context_manager.exception.category, 'NoRetry')
+
+    @patch('harmony_service.adapter.TemporaryDirectory')
+    @patch('hybig.browse.reproject')
+    @patch('harmony_service.adapter.download')
+    @patch('harmony_service.adapter.stage')
+    def test_staging_failure(
+        self, mock_stage, mock_download, mock_reproject, mock_temp_dir
+    ):
+        """A failure to stage outputs in S3 is transient, so should raise an
+        exception that Harmony will retry.
+
+        """
+        mock_temp_dir.return_value.__enter__.return_value = self.temp_dir
+        downloaded_file = self.temp_dir / 'input.tiff'
+        copy(self.red_tif_fixture, downloaded_file)
+        mock_download.return_value = downloaded_file
+
+        def fake_reproject(*args, **kwargs):
+            """Simulate reproject landing data in the tile footprint."""
+            kwargs['destination'][...] = 1
+
+        mock_reproject.side_effect = fake_reproject
+        mock_stage.side_effect = S3UploadFailedError('Failed to upload input.png')
+
+        message = Message(
+            {
+                'sources': [{'collection': 'C1234-EEDTEST', 'shortName': 'test'}],
+                'stagingLocation': self.staging_location,
+                'format': {'mime': 'image/png'},
+            }
+        )
+
+        hybig = BrowseImageGeneratorAdapter(
+            message, config=self.config, catalog=self.input_stac
+        )
+
+        with self.assertRaisesRegex(
+            HyBIGServiceError, 'Failed to upload input.png'
+        ) as context_manager:
+            hybig.invoke()
+
+        self.assertNotIsInstance(context_manager.exception, NoRetryException)
+        mock_stage.assert_called_once()

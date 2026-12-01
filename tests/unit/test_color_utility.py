@@ -88,8 +88,8 @@ class TestColorUtility(TestCase):
         self.item.add_asset('data', asset)
         self.item.add_asset('palette', palette_asset)
 
-        failed_response = Mock(Response)
-        failed_response.ok = False
+        failed_response = Response()
+        failed_response.status_code = 404
 
         get_mock.return_value = failed_response
 
@@ -220,8 +220,8 @@ class TestColorUtility(TestCase):
 
     @patch('hybig.color_utility.requests.get')
     def test_get_color_palette_request_fails(self, get_mock):
-        failed_response = Mock(Response)
-        failed_response.ok = False
+        failed_response = Response()
+        failed_response.status_code = 404
 
         get_mock.return_value = failed_response
         ds = Mock(DatasetReader)
