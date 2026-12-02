@@ -2,6 +2,7 @@ from datetime import datetime
 from unittest import TestCase
 from unittest.mock import Mock
 
+from harmony_service_lib.exceptions import NoRetryException
 from harmony_service_lib.message import Message
 from harmony_service_lib.message import Source as HarmonySource
 from harmony_service_lib.util import config
@@ -45,8 +46,11 @@ class TestAdapter(TestCase):
         with self.assertRaisesRegex(
             HyBIGInvalidMessageError,
             ('Harmony message must include a crs with scaleExtent or scaleSizes.'),
-        ):
+        ) as context_manager:
             adapter.validate_message()
+
+        # Invalid messages will not succeed on retry.
+        self.assertIsInstance(context_manager.exception, NoRetryException)
 
     def test_validate_message_scale_size_no_crs(self):
         """Ensure only messages with expected content will be processed."""

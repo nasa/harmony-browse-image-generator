@@ -6,6 +6,8 @@ from os.path import splitext
 from pathlib import Path
 from urllib.parse import urlparse
 
+import requests
+
 KNOWN_MIME_TYPES = {
     '.nc4': 'application/x-netcdf4',
     '.h5': 'application/x-hdf5',
@@ -13,6 +15,15 @@ KNOWN_MIME_TYPES = {
     '.jgw': 'text/plain',
     '.pgw': 'text/plain',
 }
+
+# Network failures for requests made directly by HyBIG, e.g. for a remote
+# palette, which may succeed if Harmony retries the work item. Downloads
+# are already retried by harmony-service-lib so a failure there is not
+# expected to succeed on retry.
+TRANSIENT_EXCEPTIONS = (
+    requests.exceptions.ConnectionError,
+    requests.exceptions.Timeout,
+)
 
 
 def get_tiled_file_extension(file_name: Path) -> str:
@@ -76,3 +87,41 @@ def get_file_mime_type(file_name: Path | str) -> str | None:
         mime_type = (KNOWN_MIME_TYPES.get(splitext(file_name)[1]), None)
 
     return mime_type[0]
+
+
+def is_transient_error(exception: BaseException) -> bool:
+    """Return True if the exception may succeed if retried.
+
+    The exception and each exception that explicitly caused it (via
+    ``raise ... from ...``) are checked, as HyBIG wraps underlying errors,
+    e.g. a failed palette request is re-raised as a ``HyBIGError``.
+
+    An error is transient if it is a network failure, or an HTTP response
+    indicating a server error or throttling.
+
+    """
+    current: BaseException | None = exception
+    while current is not None:
+        if isinstance(current, TRANSIENT_EXCEPTIONS) or is_retryable_http_status(
+            get_http_status_code(current)
+        ):
+            return True
+        current = current.__cause__
+
+    return False
+
+
+def get_http_status_code(exception: BaseException) -> int | None:
+    """Return the HTTP status code of a failed request, if available."""
+    if (
+        isinstance(exception, requests.exceptions.HTTPError)
+        and exception.response is not None
+    ):
+        return exception.response.status_code
+
+    return None
+
+
+def is_retryable_http_status(status_code: int | None) -> bool:
+    """Return True for HTTP server errors (5xx) and throttling (429)."""
+    return status_code is not None and (status_code == 429 or status_code >= 500)

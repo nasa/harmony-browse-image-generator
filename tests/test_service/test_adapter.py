@@ -8,15 +8,24 @@ from unittest.mock import call, patch
 
 import numpy as np
 import rasterio
-from harmony_service_lib.exceptions import ForbiddenException
+from harmony_service_lib.exceptions import (
+    ForbiddenException,
+    NoRetryException,
+    ServerException,
+)
 from harmony_service_lib.message import Message
 from harmony_service_lib.util import config
-from pystac import Catalog
-from rasterio.transform import array_bounds, from_bounds
+from pystac import Asset, Catalog
+from rasterio.transform import array_bounds, from_bounds, from_origin
 from rasterio.warp import Resampling
+from requests import ConnectionError as RequestsConnectionError
 
 from harmony_service.adapter import BrowseImageGeneratorAdapter
-from harmony_service.exceptions import HyBIGServiceError
+from harmony_service.exceptions import (
+    SERVICE_NAME,
+    HyBIGNoRetryError,
+    HyBIGServiceError,
+)
 from hybig.browse import (
     convert_multiband_to_raster,
     warp_thread_count,
@@ -495,8 +504,74 @@ class TestAdapter(TestCase):
             ]
         )
 
+    @patch('harmony_service.adapter.TemporaryDirectory')
+    @patch('hybig.browse.reproject')
+    @patch('harmony_service.adapter.download')
+    @patch('harmony_service.adapter.stage')
+    def test_request_outside_crs_area_of_use(
+        self, mock_stage, mock_download, mock_reproject, mock_temp_dir
+    ):
+        """Ensure a request for Antarctic data in a north polar CRS completes
+        without error, but does not attempt reprojection or produce output.
+
+        """
+        mock_temp_dir.return_value.__enter__.return_value = self.temp_dir
+        downloaded_file = self.temp_dir / 'input.tiff'
+
+        with rasterio.open(
+            downloaded_file,
+            'w',
+            driver='GTiff',
+            count=1,
+            height=300,
+            width=200,
+            dtype='uint8',
+            crs='EPSG:3031',
+            transform=from_origin(-300000, 600000, 1000, 1000),
+        ) as dst:
+            dst.write(np.ones((1, 300, 200), dtype='uint8'))
+
+        mock_download.return_value = downloaded_file
+
+        message = Message(
+            {
+                'accessToken': self.access_token,
+                'callback': 'https://example.com/',
+                'sources': [{'collection': 'C1234-EEDTEST', 'shortName': 'test'}],
+                'stagingLocation': self.staging_location,
+                'user': self.user,
+                'format': {
+                    'mime': 'image/png',
+                    'crs': 'EPSG:3413',
+                    'srs': {'epsg': 'EPSG:3413'},
+                    'scaleExtent': {
+                        'x': {'min': -4194304, 'max': 4194304},
+                        'y': {'min': -4194304, 'max': 4194304},
+                    },
+                },
+            }
+        )
+
+        hybig = BrowseImageGeneratorAdapter(
+            message, config=self.config, catalog=self.input_stac
+        )
+
+        _, output_catalog = hybig.invoke()
+
+        items = list(output_catalog.get_items())
+        self.assertEqual(len(items), 1)
+        self.assertDictEqual(items[0].assets, {})
+
+        mock_download.assert_called_once()
+        mock_reproject.assert_not_called()
+        mock_stage.assert_not_called()
+
     @patch('harmony_service.adapter.download')
     def test_forbidden_download(self, mock_download):
+        """A forbidden download will not succeed on retry, so should raise an
+        exception that Harmony will not retry.
+
+        """
         mock_download.side_effect = ForbiddenException('You are forbidden to download.')
         message = Message(
             {
@@ -509,7 +584,93 @@ class TestAdapter(TestCase):
         )
 
         with self.assertRaisesRegex(
-            HyBIGServiceError,
+            HyBIGNoRetryError,
             ('You are forbidden to download.'),
-        ):
+        ) as context_manager:
             hybig.invoke()
+
+        self.assertEqual(context_manager.exception.category, 'NoRetry')
+
+    @patch('harmony_service.adapter.download')
+    def test_download_server_error(self, mock_download):
+        """A download that failed after harmony-service-lib exhausted its
+        retries is not expected to succeed if Harmony retries, so should raise
+        an exception that Harmony will not retry.
+
+        """
+        mock_download.side_effect = ServerException('Unable to download.')
+        message = Message(
+            {
+                'sources': [{'collection': 'C1234-EEDTEST', 'shortName': 'test'}],
+            }
+        )
+
+        hybig = BrowseImageGeneratorAdapter(
+            message, config=self.config, catalog=self.input_stac
+        )
+
+        with self.assertRaisesRegex(
+            HyBIGNoRetryError, 'Unable to download.'
+        ) as context_manager:
+            hybig.invoke()
+
+        self.assertEqual(context_manager.exception.category, 'NoRetry')
+
+    @patch('harmony_service.adapter.TemporaryDirectory')
+    @patch('harmony_service.adapter.download')
+    def test_invalid_input_file(self, mock_download, mock_temp_dir):
+        """An input that is not a GeoTIFF will not succeed on retry, so should
+        raise an exception that Harmony will not retry.
+
+        """
+        mock_temp_dir.return_value.__enter__.return_value = self.temp_dir
+        downloaded_file = self.temp_dir / 'input.tiff'
+        downloaded_file.write_text('This is not a GeoTIFF.')
+        mock_download.return_value = downloaded_file
+
+        message = Message(
+            {
+                'sources': [{'collection': 'C1234-EEDTEST', 'shortName': 'test'}],
+                'format': {'mime': 'image/png'},
+            }
+        )
+
+        hybig = BrowseImageGeneratorAdapter(
+            message, config=self.config, catalog=self.input_stac
+        )
+
+        with self.assertRaises(HyBIGNoRetryError) as context_manager:
+            hybig.invoke()
+
+        self.assertEqual(context_manager.exception.category, 'NoRetry')
+
+    @patch('hybig.color_utility.requests.get')
+    @patch('harmony_service.adapter.download')
+    def test_palette_request_connection_error(self, mock_download, mock_get):
+        """A network failure retrieving the palette is transient, so should
+        raise an exception that Harmony will retry.
+
+        """
+        mock_get.side_effect = RequestsConnectionError('Connection refused.')
+        input_stac = create_stac(Granule(self.granule_url, 'image/tiff', ['data']))
+        next(input_stac.get_items()).add_asset(
+            'palette', Asset('https://www.example.com/palette.txt', roles=['palette'])
+        )
+        message = Message(
+            {
+                'sources': [{'collection': 'C1234-EEDTEST', 'shortName': 'test'}],
+            }
+        )
+
+        hybig = BrowseImageGeneratorAdapter(
+            message, config=self.config, catalog=input_stac
+        )
+
+        with self.assertRaisesRegex(
+            HyBIGServiceError, 'Failed to retrieve color table'
+        ) as context_manager:
+            hybig.invoke()
+
+        self.assertNotIsInstance(context_manager.exception, NoRetryException)
+        self.assertEqual(context_manager.exception.category, SERVICE_NAME)
+        mock_download.assert_not_called()

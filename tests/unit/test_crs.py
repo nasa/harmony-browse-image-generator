@@ -12,11 +12,13 @@ from affine import Affine
 from harmony_service_lib.message import SRS
 from rasterio.crs import CRS
 from rasterio.io import DatasetReader
+from rasterio.transform import from_origin
 
 from hybig.crs import (
     PREFERRED_CRS,
     choose_best_crs_from_metadata,
     choose_target_crs,
+    is_source_outside_crs_area_of_use,
 )
 from hybig.exceptions import HyBIGValueError
 from tests.unit.utility import rasterio_test_file
@@ -273,3 +275,152 @@ class TestCrs(TestCase):
             with self.subTest(f'{epsg_code}: {name}'):
                 actual_CRS = choose_best_crs_from_metadata(epsg_code)
                 self.assertEqual(actual_CRS, CRS.from_string(PREFERRED_CRS[expected]))
+
+
+class TestIsSourceOutsideCrsAreaOfUse(TestCase):
+    """Tests for is_source_outside_crs_area_of_use."""
+
+    north_crs = CRS.from_string(PREFERRED_CRS['north'])
+    south_crs = CRS.from_string(PREFERRED_CRS['south'])
+    global_crs = CRS.from_string(PREFERRED_CRS['global'])
+
+    def assert_outside_area_of_use(self, file_options: dict, expected: dict):
+        """Check the result for each target CRS against expected values."""
+        with rasterio_test_file(**file_options) as tmp_file:
+            with rasterio.open(tmp_file) as src_ds:
+                for target_crs, expected_result in expected.items():
+                    with self.subTest(target_crs=target_crs.to_string()):
+                        self.assertEqual(
+                            is_source_outside_crs_area_of_use(target_crs, src_ds),
+                            expected_result,
+                        )
+
+    def test_antarctic_source_near_but_not_covering_pole(self):
+        """Antarctic data, similar to a NISAR granule near -85°, is outside
+        the area of use for a north polar CRS.
+
+        """
+        self.assert_outside_area_of_use(
+            {
+                'crs': self.south_crs,
+                'transform': from_origin(-300000, 600000, 1000, 1000),
+                'height': 300,
+                'width': 200,
+            },
+            {self.north_crs: True, self.south_crs: False, self.global_crs: False},
+        )
+
+    def test_antarctic_source_covering_pole(self):
+        """Antarctic data including the south pole is outside the area of use
+        for a north polar CRS.
+
+        """
+        self.assert_outside_area_of_use(
+            {
+                'crs': self.south_crs,
+                'transform': from_origin(-500000, 500000, 1000, 1000),
+                'height': 1000,
+                'width': 1000,
+            },
+            {self.north_crs: True, self.south_crs: False, self.global_crs: False},
+        )
+
+    def test_arctic_source(self):
+        """Arctic data is outside the area of use for a south polar CRS."""
+        self.assert_outside_area_of_use(
+            {
+                'crs': self.north_crs,
+                'transform': from_origin(-500000, 500000, 1000, 1000),
+                'height': 1000,
+                'width': 1000,
+            },
+            {self.north_crs: False, self.south_crs: True, self.global_crs: False},
+        )
+
+    def test_mid_latitude_source(self):
+        """Mid-latitude data is outside the area of use for both polar CRSs."""
+        self.assert_outside_area_of_use(
+            {
+                'crs': self.global_crs,
+                'transform': from_origin(-10, 30, 1, 1),
+                'height': 10,
+                'width': 20,
+            },
+            {self.north_crs: True, self.south_crs: True, self.global_crs: False},
+        )
+
+    def test_source_partially_inside_area_of_use(self):
+        """Data that only partially overlaps the area of use is retained."""
+        self.assert_outside_area_of_use(
+            {
+                'crs': self.global_crs,
+                'transform': from_origin(-10, 70, 1, 1),
+                'height': 20,
+                'width': 20,
+            },
+            {self.north_crs: False, self.south_crs: True, self.global_crs: False},
+        )
+
+    def test_flipped_geotransform_source(self):
+        """A south-up geotransform, with a positive y resolution, is handled."""
+        self.assert_outside_area_of_use(
+            {
+                'crs': self.global_crs,
+                'transform': Affine(1, 0, -10, 0, 1, -80),
+                'height': 10,
+                'width': 20,
+            },
+            {self.north_crs: True, self.south_crs: False, self.global_crs: False},
+        )
+
+    def test_source_in_polar_grid_corner(self):
+        """Data south of 60° N, the EPSG:3413 registry area of use, is retained
+        if it is within a corner of the GIBS north polar grid.
+
+        """
+        self.assert_outside_area_of_use(
+            {
+                'crs': self.global_crs,
+                'transform': from_origin(-5, 50, 1, 1),
+                'height': 10,
+                'width': 10,
+            },
+            {self.north_crs: False, self.south_crs: True, self.global_crs: False},
+        )
+
+    def test_non_gibs_target_crs(self):
+        """Target CRSs other than the GIBS polar CRSs have no area of use, so
+        the source is never outside of it.
+
+        """
+        custom_north_polar = CRS.from_proj4(
+            '+proj=stere +lat_0=90 +lat_ts=60 +lon_0=-30 +datum=WGS84'
+        )
+        utm_zone_10n = CRS.from_string('EPSG:32610')
+        self.assert_outside_area_of_use(
+            {
+                'crs': self.south_crs,
+                'transform': from_origin(-300000, 600000, 1000, 1000),
+                'height': 300,
+                'width': 200,
+            },
+            {custom_north_polar: False, utm_zone_10n: False},
+        )
+
+    def test_source_bounds_not_transformable(self):
+        """A full-disk geostationary source has corners that are off the
+        Earth, so its geographic bounds are not finite and it is retained.
+
+        """
+        geostationary_crs = CRS.from_proj4(
+            '+proj=geos +h=35786023 +lon_0=-75 +sweep=x +datum=WGS84'
+        )
+        self.assert_outside_area_of_use(
+            {
+                'crs': geostationary_crs,
+                'transform': from_origin(-5434894.67, 5434894.67, 10000, 10000),
+                'height': 1087,
+                'width': 1087,
+            },
+            {self.north_crs: False, self.south_crs: False, self.global_crs: False},
+        )

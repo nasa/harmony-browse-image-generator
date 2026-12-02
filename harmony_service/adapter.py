@@ -26,12 +26,17 @@ from harmony_service_lib.util import (
 )
 from pystac import Asset, Catalog, Item
 
-from harmony_service.exceptions import HyBIGInvalidMessageError, HyBIGServiceError
+from harmony_service.exceptions import (
+    HyBIGInvalidMessageError,
+    HyBIGNoRetryError,
+    HyBIGServiceError,
+)
 from harmony_service.utilities import (
     asset_matches_variable,
     get_asset_name,
     get_file_mime_type,
     get_tiled_file_extension,
+    is_transient_error,
 )
 from hybig.browse import create_browse_imagery
 from hybig.color_utility import get_color_palette_from_item
@@ -142,9 +147,10 @@ class BrowseImageGeneratorAdapter(BaseHarmonyAdapter):
                 item_assets: list[tuple[str, str, str]] = []
 
                 if not image_file_list:
-                    # If output is empty, log an error message but don't throw an
-                    # Exception, just return an empty stac item
-                    self.logger.error('No output assets produced from HyBIG call.')
+                    # If output is empty, e.g. the input is outside the target
+                    # CRS's area of use, don't throw an Exception, just return an
+                    # empty stac item
+                    self.logger.warning('No output assets produced from HyBIG call.')
                     return self.create_output_stac_item(item, item_assets)
 
                 for (
@@ -167,7 +173,11 @@ class BrowseImageGeneratorAdapter(BaseHarmonyAdapter):
 
             except Exception as exception:
                 self.logger.exception(exception)
-                raise HyBIGServiceError(str(exception)) from exception
+                # Only transient errors, e.g. network failures, are retried by
+                # Harmony. Other failures are deterministic for this request.
+                if is_transient_error(exception):
+                    raise HyBIGServiceError(str(exception)) from exception
+                raise HyBIGNoRetryError(str(exception)) from exception
 
     def stage_output(self, transformed_file: Path, input_file: str) -> str:
         """Generate an output file name based on the input asset URL and the

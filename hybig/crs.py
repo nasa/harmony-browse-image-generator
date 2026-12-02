@@ -10,10 +10,13 @@ Format object.
 
 """
 
+import math
+
 import rasterio
 from harmony_service_lib.message import SRS
 from pyproj import CRS as pyCRS
 from rasterio.io import DatasetReader
+from rasterio.warp import transform_bounds
 
 from hybig.exceptions import HyBIGValueError
 
@@ -24,6 +27,14 @@ PREFERRED_CRS = {
     'north': 'EPSG:3413',  # WGS 84 / NSIDC Sea Ice Polar Stereographic North
     'south': 'EPSG:3031',  # WGS 84 / Antarctic Polar Stereographic
     'global': 'EPSG:4326',  # WGS 84 -- WGS84 - World Geodetic System 1984, used in GPS
+}
+
+# The (south, north) latitude range covered by each GIBS polar grid, which
+# spans [-4194304, 4194304] meters in x and y. The grid reaches furthest from
+# the pole at its corners: ~38.8 degrees North or South, with a little extra
+GIBS_POLAR_GRID_LATITUDES = {
+    PREFERRED_CRS['north']: (38.5, 90.0),
+    PREFERRED_CRS['south']: (-90.0, -38.5),
 }
 
 
@@ -112,3 +123,42 @@ def choose_best_crs_from_metadata(crs: rasterio.CRS) -> rasterio.CRS:
         return rasterio.CRS.from_string(PREFERRED_CRS['south'])
 
     return rasterio.CRS.from_string(PREFERRED_CRS['global'])
+
+
+def is_source_outside_crs_area_of_use(
+    target_crs: rasterio.CRS, src_ds: DatasetReader
+) -> bool:
+    """Return True if the source does not intersect the target CRS's area of use.
+
+    Only the GIBS polar CRSs have an area of use, which is the latitude range
+    covered by the GIBS polar grid, which extends to ~39°.
+    Data outside this region does not belong in the target CRS, and
+    reprojecting it can cause an OOM error.
+
+    Always returns False for other target CRSs, or if the source bounds cannot
+    be transformed to geographic coordinates, e.g. the corners of a full-disk
+    geostationary image are off the Earth.
+
+    """
+    area_of_use = GIBS_POLAR_GRID_LATITUDES.get(target_crs.to_string())
+    if area_of_use is None:
+        return False
+
+    # Some inputs have a flipped (south-up) geotransform, so the source bounds
+    # must be ordered before transforming them.
+    left, bottom, right, top = src_ds.bounds
+    src_bounds = transform_bounds(
+        src_ds.crs,
+        'EPSG:4326',
+        min(left, right),
+        min(bottom, top),
+        max(left, right),
+        max(bottom, top),
+    )
+
+    if not all(math.isfinite(bound) for bound in src_bounds):
+        return False
+
+    _, src_south, _, src_north = src_bounds
+    area_south, area_north = area_of_use
+    return src_south >= area_north or src_north <= area_south

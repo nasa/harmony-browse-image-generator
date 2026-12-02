@@ -16,6 +16,7 @@ from rasterio.coords import BoundingBox
 from rasterio.crs import CRS
 from rasterio.io import DatasetReader, DatasetWriter
 from rasterio.warp import Resampling
+from requests import HTTPError, Response
 
 from hybig.browse import (
     MAX_WARP_THREADS,
@@ -1008,6 +1009,50 @@ class TestBrowse(TestCase):
         )
         self.assertEqual(image_names, expected_names)
 
+    @patch('hybig.browse.get_target_grid_parameters')
+    @patch('hybig.browse.reproject')
+    def test_create_browse_imagery_source_outside_crs_area_of_use(
+        self, reproject_mock, get_target_grid_parameters_mock
+    ):
+        """Antarctic data requested in a north polar CRS is skipped.
+
+        No reprojection is attempted and an empty list is returned, rather
+        than an exception being raised.
+
+        """
+        message = HarmonyMessage(
+            {
+                'format': {
+                    'mime': 'image/png',
+                    'crs': 'EPSG:3413',
+                    'srs': {'epsg': 'EPSG:3413'},
+                    'scaleExtent': {
+                        'x': {'min': -4194304, 'max': 4194304},
+                        'y': {'min': -4194304, 'max': 4194304},
+                    },
+                }
+            }
+        )
+        mock_logger = MagicMock(spec=Logger)
+        raster_data = np.ones((1, 300, 200), dtype='uint8')
+
+        with rasterio_test_file(
+            raster_data=raster_data,
+            count=1,
+            height=300,
+            width=200,
+            crs=CRS.from_string('EPSG:3031'),
+            transform=Affine(1000.0, 0.0, -300000.0, 0.0, -1000.0, 600000.0),
+        ) as test_tif_filename:
+            out_file_list = create_browse_imagery(
+                message, test_tif_filename, HarmonySource({}), None, mock_logger
+            )
+
+        self.assertListEqual(out_file_list, [])
+        get_target_grid_parameters_mock.assert_not_called()
+        reproject_mock.assert_not_called()
+        mock_logger.warning.assert_called_once()
+
     def test_validate_file_crs_valid(self):
         """Valid file should return None."""
         ds = Mock(DatasetReader)
@@ -1067,7 +1112,9 @@ class TestBrowse(TestCase):
 
         with self.subTest('failed retrieval of colortable'):
             url = 'http://this-domain-does-not-exist.com/bad-url'
-            mock_get.return_value.ok = False
+            failed_response = Response()
+            failed_response.status_code = 404
+            mock_get.return_value = failed_response
 
             with self.assertRaises(HyBIGError) as excepted:
                 palette_from_remote_colortable(url)
@@ -1079,6 +1126,7 @@ class TestBrowse(TestCase):
                     ' http://this-domain-does-not-exist.com/bad-url'
                 ),
             )
+            self.assertIsInstance(excepted.exception.__cause__, HTTPError)
 
     def test_scale_paletted_1band_clips_underflow_values(self):
         """Test that values below the palette min are clipped to lowest color."""
