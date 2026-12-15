@@ -84,6 +84,11 @@ def create_browse(
 
             width: [int | none], width of the output image in gridcells.
 
+            interpolation: [str | None], interpolation method used when
+                 reprojecting to the output grid. One of "Nearest Neighbor"
+                 (default), "Bilinear" or "Bicubic" (case-insensitive). The
+                 GDAL names "near", "bilinear" and "cubic" are also accepted.
+
         palette: [str | ColorPalette | none], either a URL to a remote color palette
              that is fetched and loaded or a ColorPalette object used to color
              the output browse image. If not provided, a grayscale image is
@@ -121,6 +126,7 @@ def create_browse(
                     "y": {"min": -90, "max": 90},
                 },
                 "scale_size": {"x": 10, "y": 10},
+                "interpolation": "Bilinear",
             },
             "https://remote-colortable",
             logger,
@@ -160,9 +166,33 @@ GIBS expects to receive images in one of three Coordinate Reference System (CRS)
 | global      | EPSG:4326 | WGS 84 -- WGS84 - World Geodetic System 1984, used in GPS |
 
 HyBIG processing will attempt to choose a GIBS-suitable target CRS from the
-input image or read it from the inputs.  Reprojection is done by resampling via
-nearest neighbor. It is important to note that HyBig outputs are not scientific
-data, but browse imagery and should not be used for scientific analysis.
+input image or read it from the inputs. It is important to note that HyBig
+outputs are not scientific data, but browse imagery and should not be used for
+scientific analysis.
+
+#### Interpolation
+
+By default, reprojection resamples the input via nearest neighbor. A different
+interpolation method can be requested via the Harmony `interpolation` request
+parameter (or the `interpolation` key of the `create_browse` params). The
+supported values correspond to the UMM-S `InterpolationTypes` enumeration, and
+are matched case-insensitively:
+
+| Value              | GDAL name  | Resampling                 |
+|--------------------|------------|----------------------------|
+| `Nearest Neighbor` | `near`     | Nearest neighbor (default) |
+| `Bilinear`         | `bilinear` | Bilinear interpolation     |
+| `Bicubic`          | `cubic`    | Bicubic interpolation      |
+
+The UMM-S values `Distance-weighted averaging` and `Elliptical-weighted
+averaging` have no GDAL equivalent and are rejected, as are unrecognized values.
+
+For single-band inputs, the data values are interpolated before the color
+palette is applied, so that paletted outputs only contain colors from the
+palette. Missing data does not contribute to interpolated values. For
+multi-band (RGB or RGBA) inputs, the image channels are interpolated, weighted
+by the alpha channel so that transparent pixels do not darken the edges of
+valid data.
 
 
 ### Tiling

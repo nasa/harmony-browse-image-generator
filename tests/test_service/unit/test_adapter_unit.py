@@ -105,6 +105,33 @@ class TestAdapter(TestCase):
         except Exception:
             self.fail('valid message threw exception')
 
+    def test_validate_message_supported_interpolation(self):
+        """Supported interpolation methods pass validation."""
+        for interpolation in ['Nearest Neighbor', 'Bilinear', 'Bicubic']:
+            with self.subTest(interpolation=interpolation):
+                message = Message({'format': {'interpolation': interpolation}})
+                adapter = BrowseImageGeneratorAdapter(
+                    message, config=self.config, catalog=self.input_stac
+                )
+                try:
+                    adapter.validate_message()
+                except Exception:
+                    self.fail('valid message threw exception')
+
+    def test_validate_message_unsupported_interpolation(self):
+        """Unsupported interpolation methods are rejected without retry."""
+        message = Message({'format': {'interpolation': 'Distance-weighted averaging'}})
+        adapter = BrowseImageGeneratorAdapter(
+            message, config=self.config, catalog=self.input_stac
+        )
+        with self.assertRaisesRegex(
+            HyBIGInvalidMessageError,
+            'Interpolation "Distance-weighted averaging" is not supported by HyBIG',
+        ) as context_manager:
+            adapter.validate_message()
+
+        self.assertIsInstance(context_manager.exception, NoRetryException)
+
     def test_create_output_stac_items(self):
         """Ensure a STAC item is created with Assets for both the browse image
         and ESRI world file.

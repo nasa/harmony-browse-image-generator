@@ -39,7 +39,9 @@ from harmony_service.utilities import (
     is_transient_error,
 )
 from hybig.browse import create_browse_imagery
+from hybig.browse_utility import get_resampling_method
 from hybig.color_utility import get_color_palette_from_item
+from hybig.exceptions import HyBIGValueError
 
 
 class BrowseImageGeneratorAdapter(BaseHarmonyAdapter):
@@ -57,6 +59,7 @@ class BrowseImageGeneratorAdapter(BaseHarmonyAdapter):
         Currently imposed rules:
         1. scaleExtent and scaleSize must be accompanied by crs.
         2. scaleExtent min values must be smaller than the max values
+        3. interpolation, if specified, must be a method HyBIG supports
 
         """
         if has_scale_extents(self.message) or has_scale_sizes(self.message):
@@ -69,6 +72,12 @@ class BrowseImageGeneratorAdapter(BaseHarmonyAdapter):
             raise HyBIGInvalidMessageError(
                 'Harmony ScaleExtents must be in order [xmin,ymin,xmax,ymax].'
             )
+
+        if self.message.format is not None:
+            try:
+                get_resampling_method(self.message.format.interpolation)
+            except HyBIGValueError as exception:
+                raise HyBIGInvalidMessageError(exception.message) from exception
 
     def get_asset_from_item(self, item: Item, source: HarmonySource) -> Asset:
         """Returns the correct browse asset from a stac Item.
