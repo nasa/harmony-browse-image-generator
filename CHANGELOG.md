@@ -4,6 +4,12 @@ HyBIG follows semantic versioning. All notable changes to this project will be
 documented in this file. The format is based on [Keep a
 Changelog](http://keepachangelog.com/en/1.0.0/).
 
+## [v2.10.0] - 2026-12-14
+
+### Added
+
+* Support for the `interpolation` request parameter. In addition to the default nearest neighbor resampling, browse imagery can now be produced using `Bilinear` or `Bicubic` interpolation, matching the UMM-S `InterpolationTypes` enumeration. The equivalent GDAL names (`near`, `bilinear`, `cubic`) are also accepted. Single-band data is interpolated before the color palette is applied, so paletted outputs remain GIBS compatible. The `Distance-weighted averaging` and `Elliptical-weighted averaging` methods are not supported, and requests for them fail validation without retries.
+
 ## [v2.9.5] - 2026-12-02
 
 ### Changed
@@ -240,6 +246,8 @@ For more information on internal releases prior to NASA open-source approval,
 see legacy-CHANGELOG.md.
 
 [unreleased]: https://github.com/nasa/harmony-browse-image-generator/
+[v2.10.0]: https://github.com/nasa/harmony-browse-image-generator/releases/tag/2.10.0
+[v2.9.5]: https://github.com/nasa/harmony-browse-image-generator/releases/tag/2.9.5
 [v2.9.4]: https://github.com/nasa/harmony-browse-image-generator/releases/tag/2.9.4
 [v2.9.3]: https://github.com/nasa/harmony-browse-image-generator/releases/tag/2.9.3
 [v2.9.2]: https://github.com/nasa/harmony-browse-image-generator/releases/tag/2.9.2

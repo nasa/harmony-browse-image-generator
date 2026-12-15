@@ -8,6 +8,7 @@ from unittest import TestCase
 from unittest.mock import MagicMock, Mock, patch
 
 import numpy as np
+import rasterio
 from harmony_service_lib.message import Message as HarmonyMessage
 from harmony_service_lib.message import Source as HarmonySource
 from numpy.testing import assert_array_equal, assert_equal
@@ -15,7 +16,7 @@ from rasterio import Affine
 from rasterio.coords import BoundingBox
 from rasterio.crs import CRS
 from rasterio.io import DatasetReader, DatasetWriter
-from rasterio.warp import Resampling
+from rasterio.warp import Resampling, reproject
 from requests import HTTPError, Response
 
 from hybig.browse import (
@@ -537,6 +538,235 @@ class TestBrowse(TestCase):
         self.assertTrue(result)
         self.assertTrue(out_image.exists())
         self.assertTrue(out_world.exists())
+
+    @patch('hybig.browse.reproject')
+    def test_write_georaster_uses_requested_resampling(self, reproject_mock):
+        """The requested resampling method is passed to reproject."""
+        raster = np.ones((1, 4, 4), dtype='uint8')
+        color_map = {np.uint8(idx): (0, 0, 0, 255) for idx in range(5)}
+        grid_params = GridParams(
+            {
+                'height': 4,
+                'width': 4,
+                'crs': CRS.from_string('EPSG:4326'),
+                'transform': Affine(90.0, 0.0, -180.0, 0.0, -45.0, 90.0),
+            }
+        )
+
+        write_georaster_as_browse(
+            raster,
+            CRS.from_string('EPSG:4326'),
+            Affine.identity(),
+            color_map,
+            4,
+            grid_params,
+            MagicMock(spec=Logger),
+            driver='PNG',
+            out_file_name=self.tmp_dir / 'data.png',
+            out_world_name=self.tmp_dir / 'data.pgw',
+            resampling=Resampling.bilinear,
+        )
+
+        actual_kwargs = reproject_mock.call_args.kwargs
+        self.assertEqual(actual_kwargs['resampling'], Resampling.bilinear)
+        self.assertNotIn('src_alpha', actual_kwargs)
+        self.assertNotIn('dst_alpha', actual_kwargs)
+
+    @patch('hybig.browse.reproject')
+    def test_write_georaster_rgba_alpha_weighting(self, reproject_mock):
+        """Interpolated RGBA rasters are weighted by their alpha band.
+
+        Nearest neighbor resampling does not blend pixels, so the alpha band
+        is only used when interpolating.
+        """
+        raster = np.full((4, 4, 4), OPAQUE, dtype='uint8')
+        grid_params = GridParams(
+            {
+                'height': 4,
+                'width': 4,
+                'crs': CRS.from_string('EPSG:4326'),
+                'transform': Affine(90.0, 0.0, -180.0, 0.0, -45.0, 90.0),
+            }
+        )
+
+        test_args = [
+            (Resampling.nearest, False),
+            (Resampling.bilinear, True),
+            (Resampling.cubic, True),
+        ]
+        for resampling, expect_alpha in test_args:
+            with self.subTest(resampling=resampling):
+                reproject_mock.reset_mock()
+                write_georaster_as_browse(
+                    raster,
+                    CRS.from_string('EPSG:4326'),
+                    Affine.identity(),
+                    None,
+                    TRANSPARENT,
+                    grid_params,
+                    MagicMock(spec=Logger),
+                    driver='PNG',
+                    out_file_name=self.tmp_dir / 'rgba.png',
+                    out_world_name=self.tmp_dir / 'rgba.pgw',
+                    resampling=resampling,
+                )
+
+                actual_kwargs = reproject_mock.call_args.kwargs
+                self.assertEqual(actual_kwargs['resampling'], resampling)
+                if expect_alpha:
+                    self.assertEqual(actual_kwargs['src_alpha'], 4)
+                    self.assertEqual(actual_kwargs['dst_alpha'], 4)
+                else:
+                    self.assertNotIn('src_alpha', actual_kwargs)
+                    self.assertNotIn('dst_alpha', actual_kwargs)
+
+    @patch('hybig.browse.reproject', wraps=reproject)
+    def test_process_tile_resamples_single_band_data_before_colorizing(
+        self, reproject_mock
+    ):
+        """Single-band data is interpolated before the palette is applied.
+
+        Interpolating palette indices would produce colors unrelated to the
+        data, so with bilinear resampling the source data values are
+        reprojected (NaN marking missing data), then colorized on the target
+        grid with no second reprojection.
+        """
+        # A 2x2 source of 2 degree pixels, upsampled to a 4x4 grid of 1 degree
+        # pixels. The top right pixel is missing.
+        src_transform = Affine(2.0, 0.0, 0.0, 0.0, -2.0, 4.0)
+        source_data = np.array([[[0.0, np.nan], [0.0, 10.0]]], dtype='float32')
+        source_file = self.tmp_dir / 'source.tif'
+        with rasterio.open(
+            source_file,
+            'w',
+            driver='GTiff',
+            height=2,
+            width=2,
+            count=1,
+            dtype='float32',
+            crs=CRS.from_string('EPSG:4326'),
+            transform=src_transform,
+            nodata=np.nan,
+        ) as dst:
+            dst.write(source_data)
+
+        grid_params = GridParams(
+            {
+                'height': 4,
+                'width': 4,
+                'crs': CRS.from_string('EPSG:4326'),
+                'transform': Affine(1.0, 0.0, 0.0, 0.0, -1.0, 4.0),
+            }
+        )
+        palette = convert_colormap_to_palette(
+            {0: (0, 0, 0, 255), 5: (128, 128, 128, 255), 10: (255, 255, 255, 255)}
+        )
+        out_file = self.tmp_dir / 'output.png'
+
+        with rasterio.open(source_file) as src_ds:
+            result = process_tile(
+                src_ds,
+                [1],
+                grid_params,
+                palette,
+                'PNG',
+                out_file,
+                self.tmp_dir / 'output.pgw',
+                self.logger,
+                resampling=Resampling.bilinear,
+            )
+
+        self.assertTrue(result)
+
+        # Only the data reprojection is performed.
+        self.assertEqual(reproject_mock.call_count, 1)
+        actual_kwargs = reproject_mock.call_args.kwargs
+        self.assertEqual(actual_kwargs['resampling'], Resampling.bilinear)
+        self.assertTrue(np.isnan(actual_kwargs['src_nodata']))
+        self.assertTrue(np.isnan(actual_kwargs['dst_nodata']))
+        self.assertTrue(np.issubdtype(actual_kwargs['source'].dtype, np.floating))
+
+        with rasterio.open(out_file) as output:
+            self.assertEqual(output.count, 1)
+            output_data = output.read(1)
+            output_colormap = output.colormap(1)
+
+        # The output is still paletted, and the interpolated middle palette
+        # entry (only present in the data through interpolation) is used.
+        self.assertIn(1, output_data)
+        self.assertEqual(output_colormap[1], (128, 128, 128, 255))
+        # The missing source pixel remains transparent.
+        self.assertEqual(output_colormap[output_data[0, 3]][3], 0)
+
+    def test_create_browse_imagery_smooths_with_interpolation(self):
+        """Bilinear interpolation produces a smoother image than nearest."""
+        source_data = np.tile(np.arange(8, dtype='float32'), (1, 4, 1)) * 10
+        source_file = self.tmp_dir / 'source.tif'
+        with rasterio.open(
+            source_file,
+            'w',
+            driver='GTiff',
+            height=4,
+            width=8,
+            count=1,
+            dtype='float32',
+            crs=CRS.from_string('EPSG:4326'),
+            transform=Affine(45.0, 0.0, -180.0, 0.0, -45.0, 90.0),
+        ) as dst:
+            dst.write(source_data)
+
+        unique_values = {}
+        for interpolation in ['Nearest Neighbor', 'Bilinear']:
+            work_dir = self.tmp_dir / interpolation.replace(' ', '_')
+            work_dir.mkdir()
+            input_file = work_dir / 'input.tif'
+            shutil.copy(source_file, input_file)
+            message = HarmonyMessage(
+                {
+                    'format': {
+                        'mime': 'image/png',
+                        'crs': {'epsg': 'EPSG:4326'},
+                        'srs': {'epsg': 'EPSG:4326'},
+                        'scaleExtent': {
+                            'x': {'min': -180, 'max': 180},
+                            'y': {'min': -90, 'max': 90},
+                        },
+                        'width': 64,
+                        'height': 32,
+                        'interpolation': interpolation,
+                    }
+                }
+            )
+            out_file_list = create_browse_imagery(
+                message, str(input_file), HarmonySource({}), None, self.logger
+            )
+            with rasterio.open(out_file_list[0][0]) as output:
+                unique_values[interpolation] = len(np.unique(output.read(1)))
+
+        self.assertEqual(unique_values['Nearest Neighbor'], 8)
+        self.assertGreater(unique_values['Bilinear'], 8)
+
+    def test_create_browse_imagery_unsupported_interpolation(self):
+        """Unsupported interpolation methods raise before reading the input."""
+        message = HarmonyMessage(
+            {
+                'format': {
+                    'mime': 'image/png',
+                    'interpolation': 'Elliptical-weighted averaging',
+                }
+            }
+        )
+        with patch('rasterio.open') as rasterio_open_mock:
+            with self.assertRaisesRegex(HyBIGError, 'is not supported by HyBIG'):
+                create_browse_imagery(
+                    message,
+                    str(self.tmp_dir / 'input.tif'),
+                    HarmonySource({}),
+                    None,
+                    self.logger,
+                )
+
+        rasterio_open_mock.assert_not_called()
 
     def test_convert_singleband_to_raster_without_colortable(self):
         """Tests scale_grey_1band."""
@@ -1426,6 +1656,7 @@ class TestCreateBrowse(TestCase):
         self.assertEqual(harmony_format['scaleSize'], {'x': 10, 'y': 10})
         self.assertIsNone(harmony_message['format']['height'])
         self.assertIsNone(harmony_message['format']['width'])
+        self.assertIsNone(harmony_message['format']['interpolation'])
 
     @patch('hybig.browse.palette_from_remote_colortable')
     @patch('hybig.browse.create_browse_imagery')

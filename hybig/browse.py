@@ -16,7 +16,10 @@ from rasterio.io import DatasetReader
 from rasterio.warp import Resampling, reproject, transform_bounds
 from rasterio.windows import Window
 
-from hybig.browse_utility import get_harmony_message_from_params
+from hybig.browse_utility import (
+    get_harmony_message_from_params,
+    get_resampling_method,
+)
 from hybig.color_norm import BoundaryNorm, Normalize
 from hybig.color_palette import ColorPalette
 from hybig.color_utility import (
@@ -108,6 +111,11 @@ def create_browse(
 
             width: [int | none], width of the output image in gridcells.
 
+            interpolation: [str | None], interpolation method used when
+                 reprojecting to the output grid. One of "Nearest Neighbor"
+                 (default), "Bilinear" or "Bicubic" (case-insensitive). The
+                 GDAL names "near", "bilinear" and "cubic" are also accepted.
+
         palette: [str | ColorPalette | none], either a URL to a remote color palette
              that is fetched and loaded or a ColorPalette object used to color
              the output browse image. If not provided, a grayscale image is
@@ -145,6 +153,7 @@ def create_browse(
                     "y": {"min": -90, "max": 90},
                 },
                 "scale_size": {"x": 10, "y": 10},
+                "interpolation": "Bilinear",
             },
             "https://remote-colortable",
             logger,
@@ -188,8 +197,12 @@ def create_browse_imagery(
     If the input does not intersect the area of use of the target CRS, no
     browse imagery is created and an empty list is returned.
 
+    The interpolation method used when reprojecting is taken from the
+    message's format.interpolation, defaulting to nearest neighbor.
+
     """
     output_driver = image_driver(message.format.mime)  # type: ignore
+    resampling = get_resampling_method(message.format.interpolation)  # type: ignore
     out_image_file = output_image_file(Path(input_file_path), driver=output_driver)
     out_world_file = output_world_file(Path(input_file_path), driver=output_driver)
 
@@ -255,6 +268,7 @@ def create_browse_imagery(
                         tiled_out_image_file,
                         tiled_out_world_file,
                         logger,
+                        resampling=resampling,
                     ):
                         processed_files.append(
                             (
@@ -279,12 +293,19 @@ def process_tile(
     out_file_name: Path,
     out_world_name: Path,
     logger: Logger,
+    resampling: Resampling = Resampling.nearest,
 ) -> bool:
     """Read a region from the source dataset, convert raster, and write output.
 
     ``bands`` is the list of 1-based source band indices to read for this output
     image. A single-element list produces a paletted/greyscale image; a 3- or
     4-element list produces an RGB(A) image.
+
+    Single-band data resampled with anything other than nearest neighbor is
+    reprojected before it is colorized, because interpolating palette indices
+    (or palette colors) would produce colors that do not represent the data.
+    Multi-band data is converted to RGB(A) first and the image channels are
+    interpolated.
 
     Returns True if output files were created, False if the tile was skipped.
     """
@@ -316,6 +337,16 @@ def process_tile(
     src_crs = src_ds.crs
     src_transform = src_ds.window_transform(src_window)
 
+    resample_data_first = band_count == 1 and resampling != Resampling.nearest
+    if resample_data_first:
+        tile_source = resample_to_target_grid(
+            tile_source, src_crs, src_transform, grid_params, resampling
+        )
+        if np.all(np.isnan(tile_source)):
+            logger.info(f'Skipping empty reprojected tile: {out_file_name}')
+            del tile_source
+            return False
+
     dst_nodata = TRANSPARENT
 
     if band_count == 1:
@@ -331,18 +362,31 @@ def process_tile(
         if output_driver == 'JPEG':
             raster = raster[0:3, :, :]
 
-    written = write_georaster_as_browse(
-        raster,
-        src_crs,
-        src_transform,
-        color_map,
-        dst_nodata,
-        grid_params,
-        logger,
-        driver=output_driver,
-        out_file_name=out_file_name,
-        out_world_name=out_world_name,
-    )
+    if resample_data_first:
+        written = write_browse_image(
+            raster,
+            color_map,
+            dst_nodata,
+            grid_params,
+            logger,
+            driver=output_driver,
+            out_file_name=out_file_name,
+            out_world_name=out_world_name,
+        )
+    else:
+        written = write_georaster_as_browse(
+            raster,
+            src_crs,
+            src_transform,
+            color_map,
+            dst_nodata,
+            grid_params,
+            logger,
+            driver=output_driver,
+            out_file_name=out_file_name,
+            out_world_name=out_world_name,
+            resampling=resampling,
+        )
 
     # Explicit cleanup
     del raster
@@ -870,6 +914,42 @@ def reprojected_output_is_empty(
     return False
 
 
+def resample_to_target_grid(
+    data_array: NDArray,
+    src_crs: rasterio.CRS,
+    src_transform: rasterio.Affine,
+    grid_parameters: GridParams,
+    resampling: Resampling,
+) -> NDArray:
+    """Resample data values, before they are colorized, onto the target grid.
+
+    NaN marks missing data in both the input and the output, so missing
+    input pixels do not contribute to interpolated values, and target cells
+    with no valid source data are NaN.
+
+    """
+    destination = np.full(
+        (data_array.shape[0], grid_parameters['height'], grid_parameters['width']),
+        np.nan,
+        dtype=data_array.dtype,
+    )
+
+    reproject(
+        source=data_array,
+        destination=destination,
+        src_transform=src_transform,
+        src_crs=src_crs,
+        src_nodata=np.nan,
+        dst_transform=grid_parameters['transform'],
+        dst_crs=grid_parameters['crs'],
+        dst_nodata=np.nan,
+        resampling=resampling,
+        num_threads=warp_thread_count(),
+    )
+
+    return destination
+
+
 def write_georaster_as_browse(
     raster: NDArray,
     src_crs: rasterio.CRS,
@@ -881,12 +961,13 @@ def write_georaster_as_browse(
     driver: str = 'PNG',
     out_file_name: str | Path = 'outfile.png',
     out_world_name: str | Path = 'outfile.pgw',
+    resampling: Resampling = Resampling.nearest,
 ) -> bool:
     """Reproject the raster to the target grid and write it as a browse image.
 
     Reprojects the raster to the target grid (metadata derived from the
     original source and overridden by the input message and grid_parameters)
-    using nearest neighbor resampling.
+    using the requested resampling method (nearest neighbor by default).
 
     If the reprojected tile is empty -- every cell is the fill value, meaning
     no source data mapped into the tile footprint -- no files are written and
@@ -895,15 +976,13 @@ def write_georaster_as_browse(
 
     """
     n_bands = raster.shape[0]
-
-    creation_options = {
-        **grid_parameters,
-        'driver': driver,
-        'dtype': 'uint8',
-        'count': n_bands,
-    }
-
     dst_array = get_destination(grid_parameters, n_bands)
+
+    # When interpolating RGBA, weight each source pixel by its alpha so that
+    # transparent (no data) pixels do not darken the edges of valid data.
+    alpha_options = {}
+    if n_bands == 4 and resampling != Resampling.nearest:
+        alpha_options = {'src_alpha': 4, 'dst_alpha': 4}
 
     # Reproject all bands in a single call. reproject accepts (bands, rows,
     # cols) arrays, which avoids the per-band GDAL setup overhead of a loop.
@@ -915,14 +994,51 @@ def write_georaster_as_browse(
         dst_transform=grid_parameters['transform'],
         dst_crs=grid_parameters['crs'],
         dst_nodata=int(dst_nodata),
-        resampling=Resampling.nearest,
+        resampling=resampling,
         num_threads=warp_thread_count(),
+        **alpha_options,
     )
 
+    return write_browse_image(
+        dst_array,
+        color_map,
+        dst_nodata,
+        grid_parameters,
+        logger,
+        driver=driver,
+        out_file_name=out_file_name,
+        out_world_name=out_world_name,
+    )
+
+
+def write_browse_image(
+    dst_array: NDArray,
+    color_map: dict | None,
+    dst_nodata: int | np.uint8,
+    grid_parameters: GridParams,
+    logger: Logger,
+    driver: str = 'PNG',
+    out_file_name: str | Path = 'outfile.png',
+    out_world_name: str | Path = 'outfile.pgw',
+) -> bool:
+    """Write a raster already on the target grid as a browse image.
+
+    If the tile is empty -- every cell is the fill value -- no files are
+    written and False is returned. Otherwise the image and its world file are
+    written and True is returned.
+
+    """
     # Skip tiles that turned out empty once mapped onto the actual footprint.
     if reprojected_output_is_empty(dst_array, dst_nodata, color_map):
         logger.info(f'Skipping empty reprojected tile: {out_file_name}')
         return False
+
+    creation_options = {
+        **grid_parameters,
+        'driver': driver,
+        'dtype': 'uint8',
+        'count': dst_array.shape[0],
+    }
 
     logger.info(f'Create output image with options: {creation_options}')
 
